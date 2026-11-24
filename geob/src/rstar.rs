@@ -1,6 +1,3 @@
-use geo::BoundingRect;
-use geo_traits::to_geo::ToGeoGeometry;
-
 use crate::Geob;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -61,13 +58,16 @@ impl rstar::RTreeObject for Geob {
     type Envelope = rstar::AABB<RStarPoint>;
 
     fn envelope(&self) -> Self::Envelope {
-        let rect = self.geometry().to_geometry().bounding_rect().unwrap();
+        let rect = self.geometry().bbox();
 
-        let min = rect.min();
-        let max = rect.max();
+        // Empty geometries have no extent. The negated comparison also catches NaN
+        if !(rect.min_x() <= rect.max_x() && rect.min_y() <= rect.max_y()) {
+            return rstar::Envelope::new_empty();
+        }
+
         rstar::AABB::from_corners(
-            RStarPoint { x: min.x, y: min.y },
-            RStarPoint { x: max.x, y: max.y },
+            RStarPoint::new(rect.min_x(), rect.min_y()),
+            RStarPoint::new(rect.max_x(), rect.max_y()),
         )
     }
 }

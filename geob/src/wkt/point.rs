@@ -1,11 +1,8 @@
 use alloc::boxed::Box;
-use byteorder::{BigEndian, LittleEndian};
-use udled::{AsBytes, AsChar, Buffer, IntoTokenizer, Reader, TokenizerExt, bytes::Endian};
-use udled_tokenizers::Float;
+use udled::{AsBytes, AsChar, Buffer, Reader, bytes::Endian};
 
 use crate::{
-    GeoType,
-    wkt::common::ws,
+    wkt::common::{number, parse_list, ws, ws_opt},
     writer::{BinaryWriter, ToBytes},
 };
 
@@ -13,7 +10,6 @@ pub fn parse_point<'input, B, W>(
     input: &mut Reader<'_, 'input, B>,
     out: &mut W,
     endian: Endian,
-    write_type: bool,
 ) -> udled::Result<()>
 where
     W: BinaryWriter,
@@ -22,23 +18,23 @@ where
     B::Item: AsChar,
     B::Source: AsBytes<'input>,
 {
-    let ws = ws.into_tokenizer();
-    let ws_opt = ws.optional();
-
-    input.eat(("POINT", ws_opt, '('))?;
-    let (x, y) = input.parse((Float, &ws, Float).map_ok(|(x, _, y)| (x.value, y.value)))?;
-    input.eat((ws_opt, ')'))?;
-
-    if write_type {
-        GeoType::Point
+    if input.is("EMPTY") {
+        input.eat("EMPTY")?;
+        // Like WKB, empty points are encoded as NaN
+        f64::NAN
             .write(out, endian)
             .map_err(|err| input.error(err))?;
+        f64::NAN
+            .write(out, endian)
+            .map_err(|err| input.error(err))?;
+        return Ok(());
     }
 
-    x.write(out, endian).map_err(|err| input.error(err))?;
-    y.write(out, endian).map_err(|err| input.error(err))?;
-
-    Ok(())
+    input.eat('(')?;
+    ws_opt(input)?;
+    parse_coord(input, out, endian)?;
+    ws_opt(input)?;
+    input.eat(')')
 }
 
 pub fn parse_coord<'input, B, W>(
@@ -53,9 +49,9 @@ where
     B::Item: AsChar,
     B::Source: AsBytes<'input>,
 {
-    let ws = ws.into_tokenizer();
-
-    let (x, y) = input.parse((Float, &ws, Float).map_ok(|(x, _, y)| (x.value, y.value)))?;
+    let x = number(input)?;
+    ws(input)?;
+    let y = number(input)?;
 
     x.write(out, endian).map_err(|err| input.error(err))?;
     y.write(out, endian).map_err(|err| input.error(err))?;
@@ -75,40 +71,29 @@ where
     B::Item: AsChar,
     B::Source: AsBytes<'input>,
 {
-    let ws = ws.into_tokenizer();
-    let ws_opt = ws.optional();
+    parse_list(input, out, endian, |input, out| {
+        parse_coord(input, out, endian)
+    })
+}
 
-    input.eat('(')?;
-
-    let pos = out.position();
-
-    0u32.write(out, endian).map_err(|err| input.error(err))?;
-
-    let mut first = 0u32;
-
-    loop {
-        input.eat(&ws_opt)?;
-        if input.is(')') {
-            break;
+/// Accepts both `(1 2, 3 4)` and `((1 2), (3 4))`
+pub fn parse_multi_point<'input, B, W>(
+    input: &mut Reader<'_, 'input, B>,
+    out: &mut W,
+    endian: Endian,
+) -> udled::Result<()>
+where
+    W: BinaryWriter,
+    W::Error: Into<Box<dyn core::error::Error + Send + Sync>>,
+    B: Buffer<'input>,
+    B::Item: AsChar,
+    B::Source: AsBytes<'input>,
+{
+    parse_list(input, out, endian, |input, out| {
+        if input.is('(') || input.is("EMPTY") {
+            parse_point(input, out, endian)
+        } else {
+            parse_coord(input, out, endian)
         }
-
-        if first > 0 {
-            input.eat((',', &ws_opt))?;
-        }
-
-        first += 1;
-
-        parse_coord(input, out, endian)?;
-
-        input.eat(&ws_opt)?;
-    }
-    input.eat((ws_opt, ')'))?;
-
-    match endian {
-        Endian::Big => out.write_u32_at::<BigEndian>(pos, first),
-        Endian::Lt => out.write_u32_at::<LittleEndian>(pos, first),
-    }
-    .map_err(|err| input.error(err))?;
-
-    Ok(())
+    })
 }

@@ -8,7 +8,7 @@ members = ["geob", "rusqlite-geob"]
 geo-types = { version = "0.7", features = [], }
 rusqlite = { version = "0.37", default-features = false }
 geo = { version = "0.33", default-features = false }
-rstar = { version = "0.13", default-featuresf = false }
+rstar = { version = "0.13", default-features = false }
 geo-traits = { version = "0.3" }
 udled = { version = "0.6" }
 udled-tokenizers = { version = "0.5" }

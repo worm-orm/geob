@@ -22,9 +22,13 @@ mod geotypes;
 #[cfg(feature = "proj")]
 mod projection;
 
+#[cfg(feature = "proj")]
+pub use self::projection::ProjectError;
+
 pub use self::{
     // binary::GeoType,
     geob::Geob,
+    rect::Rect,
     srid::{EPSG, SRID},
     types::{GeoType, GeobRef},
 };

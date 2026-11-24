@@ -6,6 +6,7 @@ use crate::writer::ToBytes;
 #[repr(C)]
 pub enum Unit {
     Meter,
+    Degree,
     Unknown,
 }
 
@@ -55,9 +56,9 @@ impl EPSG {
     pub const WGS84: EPSG = EPSG {
         id: 4326,
         name: Cow::Borrowed("WGS84"),
-        unit: Unit::Meter,
+        unit: Unit::Degree,
         datum: Datum::WGS84,
-        crs: CRS::Projected,
+        crs: CRS::Geodetic,
         cs: CoordinateSystem::Ellipsoidal,
     };
 }

@@ -1,6 +1,6 @@
 use crate::types::Polygon;
 
-use crate::{Geob, rect::Rect, types::GeometryRef};
+use crate::{rect::Rect, types::GeometryRef};
 
 impl<'a> GeometryRef<'a> {
     pub fn bbox(&self) -> Rect {
@@ -168,12 +168,11 @@ impl<'a> GeometryRef<'a> {
         Rect::new(min_x, min_y, max_x, max_y)
     }
 
-    pub fn to_polygon(&self) -> Polygon {
+    /// Returns `None` if the geometry is not a polygon
+    pub fn to_polygon(&self) -> Option<Polygon> {
         match self {
-            GeometryRef::Polygon(polygon) => (*polygon).into(),
-            _ => {
-                todo!()
-            }
+            GeometryRef::Polygon(polygon) => Some((*polygon).into()),
+            _ => None,
         }
     }
 }

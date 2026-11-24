@@ -10,6 +10,11 @@ use udled::{
 };
 use udled_tokenizers::Ident;
 
+/// Escape a SQL identifier for use inside double quotes
+pub fn quote(name: &str) -> String {
+    name.replace('"', "\"\"")
+}
+
 pub trait Lookup {
     fn replace(&self, name: &str, output: &mut String) -> fmt::Result;
 }

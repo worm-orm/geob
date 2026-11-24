@@ -5,12 +5,37 @@ use geo::{
     Intersects, Within,
 };
 use geo_traits::to_geo::{ToGeoGeometry, ToGeoPoint};
-use geob::{GeoType, Geob, types::GeometryRef};
-use rusqlite::{Connection, Error, Result, functions::FunctionFlags};
+use geob::{Geob, types::GeometryRef};
+use rusqlite::{
+    Connection, Error, Result,
+    functions::{Context, FunctionFlags},
+};
 
-use crate::template::{Lookup, replace};
+use crate::template::{Lookup, quote, replace};
 
 const COLUMN_TRIGGER: &str = include_str!("column_trigger.sql");
+
+fn user_error(msg: &str) -> Error {
+    Error::UserFunctionError(msg.into())
+}
+
+/// Empty points have NaN coordinates
+fn is_finite(coord: geo::Coord) -> bool {
+    coord.x.is_finite() && coord.y.is_finite()
+}
+
+/// Get two geometries with the same SRID, or `None` if any of them are NULL
+fn get_pair(ctx: &Context<'_>) -> Result<Option<(Geob, Geob)>> {
+    let (Some(a), Some(b)) = (ctx.get::<Option<Geob>>(0)?, ctx.get::<Option<Geob>>(1)?) else {
+        return Ok(None);
+    };
+
+    if a.srid() != b.srid() {
+        return Err(user_error("Geometries have different SRIDs"));
+    }
+
+    Ok(Some((a, b)))
+}
 
 pub fn register_functions(conn: &Connection) -> Result<bool> {
     conn.create_scalar_function(
@@ -18,23 +43,21 @@ pub fn register_functions(conn: &Connection) -> Result<bool> {
         1,
         FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| {
-            //
+            let Some(text) = ctx.get::<Option<String>>(0)? else {
+                return Ok(None);
+            };
 
-            let text: String = ctx.get(0)?;
-
-            let output =
-                Geob::from_text(&text).map_err(|err| Error::UserFunctionError(err.into()))?;
-
-            Ok(output)
+            Geob::from_text(&text)
+                .map(Some)
+                .map_err(|err| Error::UserFunctionError(err.into()))
         },
     )?;
 
     conn.create_scalar_function("ST_ToText", 1, FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
-        let text: Geob = ctx.get(0)?;
-
-        let output = text.to_string();
-
-        Ok(output)
+        let Some(geo) = ctx.get::<Option<Geob>>(0)? else {
+            return Ok(None);
+        };
+        Ok(Some(geo.to_string()))
     })?;
 
     conn.create_scalar_function(
@@ -42,11 +65,10 @@ pub fn register_functions(conn: &Connection) -> Result<bool> {
         1,
         FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| {
-            let text: Geob = ctx.get(0)?;
-
-            let output: u32 = text.srid().into();
-
-            Ok(output)
+            let Some(geo) = ctx.get::<Option<Geob>>(0)? else {
+                return Ok(None);
+            };
+            Ok(Some(u32::from(geo.srid())))
         },
     )?;
 
@@ -55,8 +77,10 @@ pub fn register_functions(conn: &Connection) -> Result<bool> {
         1,
         FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| {
-            let geo: Geob = ctx.get(0)?;
-            Ok(geo.kind().to_string())
+            let Some(geo) = ctx.get::<Option<Geob>>(0)? else {
+                return Ok(None);
+            };
+            Ok(Some(geo.kind().to_string()))
         },
     )?;
 
@@ -66,18 +90,20 @@ pub fn register_functions(conn: &Connection) -> Result<bool> {
         2,
         FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| {
-            let mut text: Geob = ctx.get(0)?;
-            let srid: u32 = ctx.get(1)?;
+            let Some(geo) = ctx.get::<Option<Geob>>(0)? else {
+                return Ok(None);
+            };
+            let Some(srid) = ctx.get::<Option<u32>>(1)? else {
+                return Ok(None);
+            };
 
-            let text_srid: u32 = text.srid().into();
-
-            if srid == text_srid {
-                return Ok(text);
+            if srid == u32::from(geo.srid()) {
+                return Ok(Some(geo));
             }
 
-            text.project(srid);
-
-            Ok(text)
+            geo.try_project_into(srid)
+                .map(Some)
+                .map_err(|err| Error::UserFunctionError(err.into()))
         },
     )?;
 
@@ -86,45 +112,28 @@ pub fn register_functions(conn: &Connection) -> Result<bool> {
         2,
         FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| {
-            let a: Geob = ctx.get(0)?;
-            let b: Geob = ctx.get(1)?;
-
-            if a.kind() != GeoType::Point {
-            } else if b.kind() != GeoType::Point {
-            }
-
-            if a.srid() != b.srid() {}
-
-            let a = a.geometry();
-            let b = b.geometry();
-
-            let distance = match (a, b) {
-                (GeometryRef::Point(a), GeometryRef::Point(b)) => {
-                    let a = a.to_point();
-                    let b = b.to_point();
-
-                    let ditance = Haversine.distance(a, b);
-                    ditance
-                }
-                _ => {
-                    todo!()
-                }
+            let Some((a, b)) = get_pair(ctx)? else {
+                return Ok(None);
             };
 
-            Ok(distance)
+            match (a.geometry(), b.geometry()) {
+                (GeometryRef::Point(a), GeometryRef::Point(b)) => {
+                    Ok(Some(Haversine.distance(a.to_point(), b.to_point())))
+                }
+                _ => Err(user_error("ST_Distance only supports POINT geometries")),
+            }
         },
     )?;
 
     conn.create_scalar_function("ST_Within", 2, FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
-        let a: Geob = ctx.get(0)?;
-        let b: Geob = ctx.get(1)?;
-
-        if a.srid() != b.srid() {}
+        let Some((a, b)) = get_pair(ctx)? else {
+            return Ok(None);
+        };
 
         let a = a.geometry().to_geometry();
         let b = b.geometry().to_geometry();
 
-        Ok(a.is_within(&b))
+        Ok(Some(a.is_within(&b)))
     })?;
 
     conn.create_scalar_function(
@@ -132,15 +141,14 @@ pub fn register_functions(conn: &Connection) -> Result<bool> {
         2,
         FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| {
-            let a: Geob = ctx.get(0)?;
-            let b: Geob = ctx.get(1)?;
-
-            if a.srid() != b.srid() {}
+            let Some((a, b)) = get_pair(ctx)? else {
+                return Ok(None);
+            };
 
             let a = a.geometry().to_geometry();
             let b = b.geometry().to_geometry();
 
-            Ok(a.contains(&b))
+            Ok(Some(a.contains(&b)))
         },
     )?;
 
@@ -149,17 +157,14 @@ pub fn register_functions(conn: &Connection) -> Result<bool> {
         2,
         FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| {
-            let a: Geob = ctx.get(0)?;
-            let b: Geob = ctx.get(1)?;
-
-            if a.srid() != b.srid() {
-                todo!("SRID")
-            }
+            let Some((a, b)) = get_pair(ctx)? else {
+                return Ok(None);
+            };
 
             let a = a.geometry().to_geometry();
             let b = b.geometry().to_geometry();
 
-            Ok(a.intersects(&b))
+            Ok(Some(a.intersects(&b)))
         },
     )?;
 
@@ -168,19 +173,16 @@ pub fn register_functions(conn: &Connection) -> Result<bool> {
         1,
         FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| {
-            let a: Geob = ctx.get(0)?;
-
-            let srid = a.srid();
-
-            let a = a.geometry().to_geometry();
-
-            let Some(out) = a.bounding_rect() else {
-                todo!()
+            let Some(geo) = ctx.get::<Option<Geob>>(0)? else {
+                return Ok(None);
             };
 
-            let geob = Geob::from_geo_type(&out.to_polygon(), srid);
-
-            Ok(geob)
+            Ok(geo
+                .geometry()
+                .to_geometry()
+                .bounding_rect()
+                .filter(|m| is_finite(m.min()) && is_finite(m.max()))
+                .map(|m| Geob::from_geo_type(&m.to_polygon(), geo.srid())))
         },
     )?;
 
@@ -197,7 +199,7 @@ pub fn register_functions(conn: &Connection) -> Result<bool> {
                 srid,
             },
         )
-        .expect("Render");
+        .map_err(|err| Error::UserFunctionError(err.into()))?;
 
         unsafe { ctx.get_connection()?.execute_batch(&sql) }?;
 
@@ -205,28 +207,32 @@ pub fn register_functions(conn: &Connection) -> Result<bool> {
     })?;
 
     conn.create_scalar_function("ST_Area", 1, FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
-        let a: Geob = ctx.get(0)?;
-
-        let a = a.geometry().to_geometry();
-
-        let area = a.geodesic_area_unsigned();
-
-        Ok(area)
+        let Some(geo) = ctx.get::<Option<Geob>>(0)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            geo.geometry().to_geometry().geodesic_area_signed().abs(),
+        ))
     })?;
 
     conn.create_scalar_function("ST_Area", 2, FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
-        let a: Geob = ctx.get(0)?;
-        let accurate: bool = ctx.get(1)?;
-
-        let a = a.geometry().to_geometry();
-
-        let area = if accurate {
-            a.geodesic_area_signed()
-        } else {
-            a.chamberlain_duquette_signed_area()
+        let Some(geo) = ctx.get::<Option<Geob>>(0)? else {
+            return Ok(None);
+        };
+        let Some(accurate) = ctx.get::<Option<bool>>(1)? else {
+            return Ok(None);
         };
 
-        Ok(area)
+        let geo = geo.geometry().to_geometry();
+
+        let area = if accurate {
+            geo.geodesic_area_signed()
+        } else {
+            geo.chamberlain_duquette_signed_area()
+        };
+
+        // The sign only tells the winding order
+        Ok(Some(area.abs()))
     })?;
 
     conn.create_scalar_function(
@@ -234,13 +240,10 @@ pub fn register_functions(conn: &Connection) -> Result<bool> {
         1,
         FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| {
-            let a: Geob = ctx.get(0)?;
-
-            let a = a.geometry().to_geometry();
-
-            let area = a.geodesic_perimeter();
-
-            Ok(area)
+            let Some(geo) = ctx.get::<Option<Geob>>(0)? else {
+                return Ok(None);
+            };
+            Ok(Some(geo.geometry().to_geometry().geodesic_perimeter()))
         },
     )?;
 
@@ -249,13 +252,14 @@ pub fn register_functions(conn: &Connection) -> Result<bool> {
         1,
         FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| {
-            let geo: Geob = ctx.get(0)?;
+            let Some(geo) = ctx.get::<Option<Geob>>(0)? else {
+                return Ok(None);
+            };
+            let point = geo.geometry().to_geometry().centroid();
 
-            let a = geo.geometry().to_geometry();
-
-            let area = a.centroid();
-
-            Ok(area.map(|point| Geob::new_point(geo.srid(), point.x(), point.y()).unwrap()))
+            Ok(point
+                .filter(|m| is_finite(m.0))
+                .map(|m| Geob::new_point(geo.srid(), m.x(), m.y()).unwrap()))
         },
     )?;
 
@@ -272,13 +276,18 @@ impl<'a> Lookup for AddColumn<'a> {
     fn replace(&self, name: &str, output: &mut String) -> core::fmt::Result {
         match name {
             "name" => {
-                write!(output, "{}_{}_geob_trigger", self.table, self.column)?;
+                write!(
+                    output,
+                    "{}_{}_geob_trigger",
+                    quote(self.table),
+                    quote(self.column)
+                )?;
             }
             "table" => {
-                output.push_str(self.table);
+                output.push_str(&quote(self.table));
             }
             "column" => {
-                output.push_str(self.column);
+                output.push_str(&quote(self.column));
             }
             "srid" => {
                 write!(output, "{}", self.srid)?;

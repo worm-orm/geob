@@ -1,6 +1,6 @@
 use crate::{
     GeoType, SRID,
-    types::{GeobParser, GeobRef, GeometryRef, LineStringRef, PointRef, PolygonRef},
+    types::{ENDIAN_LEN, GeobParser, GeobRef, GeometryRef, LineStringRef, PointRef, PolygonRef},
     util::{get_endian, read_u32, write_u32},
     wkt,
     writer::{BinaryWriter, ToBytes},
@@ -89,7 +89,11 @@ impl Geob {
 
     pub fn set_srid(&mut self, srid: SRID) {
         let endian = self.endian();
-        write_u32(Arc::make_mut(&mut self.0), srid.into(), endian);
+        write_u32(
+            &mut Arc::make_mut(&mut self.0)[ENDIAN_LEN..],
+            srid.into(),
+            endian,
+        );
     }
 
     pub fn kind(&self) -> GeoType {

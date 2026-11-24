@@ -245,7 +245,6 @@ dependencies = [
  "rusqlite",
  "serde",
  "udled",
- "udled-tokenizers",
 ]
 
 [[package]]

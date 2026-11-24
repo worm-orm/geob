@@ -2,12 +2,12 @@ use core::fmt;
 
 use alloc::vec::Vec;
 use udled::{
-    AsSlice, Input, TokenizerExt,
+    Input,
     bytes::{Endian, FromBytes, FromBytesExt},
 };
 
 use crate::{
-    Geob,
+    types::layout,
     util::{read_f64, read_u32},
 };
 
@@ -78,11 +78,8 @@ impl<'input> FromBytes<'input, &'input [u8]> for CoordRef<'input> {
         reader: &mut udled::Reader<'_, 'input, &'input [u8]>,
         endian: Endian,
     ) -> udled::Result<Self> {
-        let x = reader.parse((f64::byteorder(endian), f64::byteorder(endian)).slice())?;
-        Ok(CoordRef {
-            data: x.value,
-            endian,
-        })
+        let data = layout::take(reader, endian, layout::coord)?;
+        Ok(CoordRef { data, endian })
     }
 }
 
@@ -173,18 +170,10 @@ impl<'input> FromBytes<'input, &'input [u8]> for CoordSeqRef<'input> {
         reader: &mut udled::Reader<'_, 'input, &'input [u8]>,
         byteorder: Endian,
     ) -> udled::Result<Self> {
-        let len = reader.parse(u32::byteorder(byteorder))?;
-
-        let coords = reader.parse(
-            CoordRef::byteorder(byteorder)
-                .repeat(len.value as _)
-                .spanned(),
-        )?;
-
-        let span = len.span + coords;
+        let data = layout::take(reader, byteorder, layout::coord_seq)?;
 
         Ok(CoordSeqRef {
-            data: reader.buffer().sliced(span).unwrap(),
+            data,
             endian: byteorder,
         })
     }
@@ -262,31 +251,11 @@ impl<'a> MultiCoordSeqRef<'a> {
     }
 
     pub fn get(&self, idx: usize) -> Option<CoordSeqRef<'a>> {
-        if idx >= self.len() {
-            return None;
-        }
-
-        let mut input = Input::new(&self.data[4..]);
-
-        if idx == 0 {
-            input
-                .parse(CoordSeqRef::byteorder(self.endian))
-                .map(|m| m.value)
-                .ok()
-        } else {
-            for i in 0..=idx {
-                if i == idx {
-                    return input
-                        .parse(CoordSeqRef::byteorder(self.endian))
-                        .map(|m| m.value)
-                        .ok();
-                } else {
-                    input.eat(CoordSeqRef::byteorder(self.endian)).ok();
-                }
-            }
-
-            None
-        }
+        let data = layout::nth(self.data, self.endian, idx, layout::coord_seq)?;
+        Some(CoordSeqRef {
+            data,
+            endian: self.endian,
+        })
     }
 
     pub fn iter(&self) -> MultiCoordSeqIter<'a> {
@@ -335,18 +304,10 @@ impl<'input> FromBytes<'input, &'input [u8]> for MultiCoordSeqRef<'input> {
         reader: &mut udled::Reader<'_, 'input, &'input [u8]>,
         byteorder: Endian,
     ) -> udled::Result<Self> {
-        let len = reader.parse(u32::byteorder(byteorder))?;
-
-        let coords = reader.parse(
-            CoordSeqRef::byteorder(byteorder)
-                .repeat(len.value as _)
-                .spanned(),
-        )?;
-
-        let span = len.span + coords;
+        let data = layout::take(reader, byteorder, layout::multi_coord_seq)?;
 
         Ok(MultiCoordSeqRef {
-            data: reader.buffer().sliced(span).unwrap(),
+            data,
             endian: byteorder,
         })
     }
@@ -385,31 +346,11 @@ impl<'a> CoordSegSegSegRef<'a> {
     }
 
     pub fn get(&self, idx: usize) -> Option<MultiCoordSeqRef<'a>> {
-        if idx >= self.len() {
-            return None;
-        }
-
-        let mut input = Input::new(&self.data[4..]);
-
-        if idx == 0 {
-            input
-                .parse(MultiCoordSeqRef::byteorder(self.endian))
-                .map(|m| m.value)
-                .ok()
-        } else {
-            for i in 0..=idx {
-                if i == idx {
-                    return input
-                        .parse(MultiCoordSeqRef::byteorder(self.endian))
-                        .map(|m| m.value)
-                        .ok();
-                } else {
-                    input.parse(MultiCoordSeqRef::byteorder(self.endian)).ok();
-                }
-            }
-
-            None
-        }
+        let data = layout::nth(self.data, self.endian, idx, layout::multi_coord_seq)?;
+        Some(MultiCoordSeqRef {
+            data,
+            endian: self.endian,
+        })
     }
 
     pub fn iter(&self) -> CoordSegSegSegIter<'a> {
@@ -452,17 +393,10 @@ impl<'input> FromBytes<'input, &'input [u8]> for CoordSegSegSegRef<'input> {
         reader: &mut udled::Reader<'_, 'input, &'input [u8]>,
         byteorder: Endian,
     ) -> udled::Result<Self> {
-        let len = reader.parse(u32::byteorder(byteorder))?;
-        let coords = reader.parse(
-            MultiCoordSeqRef::byteorder(byteorder)
-                .repeat(len.value as _)
-                .spanned(),
-        )?;
-
-        let span = len.span + coords;
+        let data = layout::take(reader, byteorder, layout::multi_polygon)?;
 
         Ok(CoordSegSegSegRef {
-            data: reader.buffer().sliced(span).unwrap(),
+            data,
             endian: byteorder,
         })
     }

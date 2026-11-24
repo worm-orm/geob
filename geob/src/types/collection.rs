@@ -1,15 +1,15 @@
 use alloc::fmt;
 use udled::{
-    AsSlice, Input, TokenizerExt,
+    Input,
     bytes::{Endian, FromBytes, FromBytesExt},
 };
 
 use crate::{
-    GeoType,
-    types::{geometry::GeometryRef, types::TYPE_LEN},
+    types::{geometry::GeometryRef, layout},
     util::read_u32,
 };
 
+// Bytecode: len(u32) 0..len(geometry)
 #[derive(Clone, Copy)]
 pub struct CollectionRef<'a> {
     bytes: &'a [u8],
@@ -18,35 +18,15 @@ pub struct CollectionRef<'a> {
 
 impl<'a> CollectionRef<'a> {
     pub fn len(&self) -> usize {
-        read_u32(&self.bytes[TYPE_LEN..], self.endian) as _
+        read_u32(self.bytes, self.endian) as _
     }
 
     pub fn get(&self, idx: usize) -> Option<GeometryRef<'a>> {
-        if idx >= self.len() {
-            return None;
-        }
-
-        let mut input = Input::new(self.bytes);
-
-        if idx == 0 {
-            input
-                .parse(GeometryRef::byteorder(self.endian))
-                .map(|m| m.value)
-                .ok()
-        } else {
-            for i in 0..=idx {
-                if i == idx {
-                    return input
-                        .parse(GeometryRef::byteorder(self.endian))
-                        .map(|m| m.value)
-                        .ok();
-                } else {
-                    input.parse(GeometryRef::byteorder(self.endian)).ok();
-                }
-            }
-
-            None
-        }
+        let bytes = layout::nth(self.bytes, self.endian, idx, layout::geometry)?;
+        Input::new(bytes)
+            .parse(GeometryRef::byteorder(self.endian))
+            .map(|m| m.value)
+            .ok()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = GeometryRef<'a>> + '_ {
@@ -57,29 +37,13 @@ impl<'a> CollectionRef<'a> {
 
 impl<'a> fmt::Debug for CollectionRef<'a> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        todo!()
+        f.debug_list().entries(self.iter()).finish()
     }
 }
 
 impl<'a> PartialEq for CollectionRef<'a> {
     fn eq(&self, other: &Self) -> bool {
-        todo!()
-    }
-}
-
-struct CollectionType;
-
-impl<'input> FromBytes<'input, &'input [u8]> for CollectionType {
-    fn parse(
-        reader: &mut udled::Reader<'_, 'input, &'input [u8]>,
-        byteorder: Endian,
-    ) -> udled::Result<Self> {
-        let ty = reader.parse(GeoType::byteorder(byteorder))?;
-        if ty.value != GeoType::Collection {
-            return Err(reader.error("Expected a collection"))?;
-        }
-
-        Ok(Self)
+        self.len() == other.len() && self.iter().eq(other.iter())
     }
 }
 
@@ -88,18 +52,10 @@ impl<'a> FromBytes<'a, &'a [u8]> for CollectionRef<'a> {
         reader: &mut udled::Reader<'_, 'a, &'a [u8]>,
         byteorder: Endian,
     ) -> udled::Result<Self> {
-        let start = reader.parse(CollectionType::byteorder(byteorder).spanned())?;
-        let len = reader.parse(u32::byteorder(byteorder))?;
-        let coords = reader.parse(
-            GeometryRef::byteorder(byteorder)
-                .repeat(len.value as _)
-                .spanned(),
-        )?;
-
-        let span = start + coords;
+        let bytes = layout::take(reader, byteorder, layout::collection)?;
 
         Ok(CollectionRef {
-            bytes: reader.buffer().sliced(span).unwrap(),
+            bytes,
             endian: byteorder,
         })
     }

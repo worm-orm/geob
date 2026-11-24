@@ -1,15 +1,15 @@
 use alloc::vec::Vec;
-use udled::{AsBytes, AsChar, Buffer, Input, Tokenizer, bytes::Endian};
-use udled_tokenizers::Integer;
+use udled::{AsBytes, AsChar, Buffer, EOF, Input, Tokenizer, bytes::Endian};
 
-use crate::{Geob, wkt::geometry::parse_geometry, writer::ToBytes};
+use crate::{
+    Geob,
+    wkt::{common::ws_opt, geometry::parse_geometry},
+    writer::ToBytes,
+};
 
-mod collection;
 mod common;
 mod display;
 mod geometry;
-mod line_string;
-mod multi_line_string;
 mod point;
 mod polygon;
 
@@ -48,13 +48,20 @@ where
             }
         }
 
-        let (_, srid, _) = reader.parse((("SRID", "="), Integer, ";"))?;
+        reader.eat(("SRID", "="))?;
+        let srid = common::srid(reader)?;
+        reader.eat(";")?;
+        ws_opt(reader)?;
 
-        (srid.value as u32)
-            .write(&mut output, endian)
+        srid.write(&mut output, endian)
             .map_err(|err| reader.error(err))?;
 
         parse_geometry(reader, &mut output, endian)?;
+
+        ws_opt(reader)?;
+        if !reader.is(EOF) {
+            return Err(reader.error("Expected end of input"));
+        }
 
         Ok(output)
     }

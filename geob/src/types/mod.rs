@@ -1,6 +1,7 @@
 mod collection;
 mod coords;
 mod geometry;
+pub(crate) mod layout;
 mod line_string;
 mod muli_line_string;
 mod multi_point;

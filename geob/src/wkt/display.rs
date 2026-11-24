@@ -34,51 +34,28 @@ pub fn display_geometry(geo: GeobRef<'_>, f: &mut fmt::Formatter) -> fmt::Result
 fn display_inner(out: &[u8], endian: Endian, f: &mut fmt::Formatter) -> FmtResult {
     let ty = Input::new(&*out).parse(GeoType::byteorder(endian)).unwrap();
 
-    let len = match ty.value {
-        GeoType::Point => {
-            write!(f, "POINT(")?;
-            let ret = display_coords(&out[1..], endian, f)?;
-            write!(f, ")")?;
-            ret
-        }
-        GeoType::LineString => {
-            write!(f, "LINESTRING(")?;
-            let ret = display_line_string(&out[1..], endian, f)?;
-            write!(f, ")")?;
-            ret
-        }
-        GeoType::Polygon => {
-            write!(f, "POLYGON(")?;
-            let ret = display_polygon(&out[1..], endian, f)?;
-            write!(f, ")")?;
-            ret
-        }
-        GeoType::MultiPoint => {
-            write!(f, "MULTIPOINT(")?;
-            let ret = display_line_string(&out[1..], endian, f)?;
-            write!(f, ")")?;
-            ret
-        }
-        GeoType::MultiLineString => {
-            write!(f, "MULTILINESTRING(")?;
-            let ret = display_polygon(&out[1..], endian, f)?;
-            write!(f, ")")?;
-            ret
-        }
+    let (ty, out) = (ty.value, &out[1..]);
 
-        GeoType::MultiPolygon => {
-            write!(f, "MULTIPOLYGON(")?;
-            let ret = display_multipolygon(&out[1..], endian, f)?;
-            write!(f, ")")?;
-            ret
-        }
-        GeoType::Collection => {
-            write!(f, "GEOMETRYCOLLECTION(")?;
-            let ret = display_collection(&out[1..], endian, f)?;
-            write!(f, ")")?;
-            ret
-        }
+    // Like WKB, empty points are encoded as NaN
+    let empty = match ty {
+        GeoType::Point => read_f64(out, endian).is_nan() && read_f64(&out[8..], endian).is_nan(),
+        _ => read_u32(out, endian) == 0,
     };
+
+    if empty {
+        write!(f, "{ty} EMPTY")?;
+        return Ok(1 + if ty == GeoType::Point { 16 } else { 4 });
+    }
+
+    write!(f, "{ty}(")?;
+    let len = match ty {
+        GeoType::Point => display_coords(out, endian, f)?,
+        GeoType::LineString | GeoType::MultiPoint => display_line_string(out, endian, f)?,
+        GeoType::Polygon | GeoType::MultiLineString => display_polygon(out, endian, f)?,
+        GeoType::MultiPolygon => display_multipolygon(out, endian, f)?,
+        GeoType::Collection => display_collection(out, endian, f)?,
+    };
+    write!(f, ")")?;
 
     Ok(1 + len)
 }

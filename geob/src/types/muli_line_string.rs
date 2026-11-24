@@ -1,11 +1,11 @@
 use alloc::fmt;
-use udled::{
-    TokenizerExt,
-    bytes::{Endian, FromBytes, FromBytesExt},
-};
+use udled::bytes::{Endian, FromBytes};
 
 use crate::{
-    types::coords::{CoordSeqRef, MultiCoordSeqIter, MultiCoordSeqRef},
+    types::{
+        coords::{CoordSeqRef, MultiCoordSeqIter, MultiCoordSeqRef},
+        layout,
+    },
     util::read_u32,
 };
 
@@ -49,10 +49,10 @@ impl<'input> FromBytes<'input, &'input [u8]> for MultiLineStringRef<'input> {
         reader: &mut udled::Reader<'_, 'input, &'input [u8]>,
         byteorder: udled::bytes::Endian,
     ) -> udled::Result<Self> {
-        let bytes = reader.parse(MultiCoordSeqRef::byteorder(byteorder).slice())?;
+        let bytes = layout::take(reader, byteorder, layout::multi_coord_seq)?;
 
         Ok(Self {
-            bytes: bytes.value,
+            bytes,
             endian: byteorder,
         })
     }

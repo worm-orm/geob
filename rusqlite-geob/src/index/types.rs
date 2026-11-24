@@ -2,37 +2,49 @@ use std::ffi::c_int;
 
 use geob::GeoType;
 
+pub const ROWID_IDX: c_int = -1;
 pub const ID_IDX: c_int = 0;
 pub const GEO_IDX: c_int = 1;
 pub const DISTANCE_IDX: c_int = 2;
 
 bitflags::bitflags! {
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     #[repr(C)]
     pub struct QueryPlanFlags: c_int {
-        // start = $value  -- constraint exists
         const DISTANCE_EQ = 1 << 0;
-        // stop = $value   -- constraint exists
-
-        const DISTANCE_LT  = 1 << 1;
-        const DISTANCE_LTE  = 1 << 2;
-        // step = $value   -- constraint exists
-
+        const DISTANCE_LT = 1 << 1;
+        const DISTANCE_LTE = 1 << 2;
         const DISTANCE_GT = 1 << 3;
-        const DISTANCE_GTE = 1<< 4;
+        const DISTANCE_GTE = 1 << 4;
 
         const GEOMETRY_EQ = 1 << 5;
-        const GEMETRY_IN = 1 << 6;
+        const GEOMETRY_MATCH = 1 << 6;
 
         const ID_EQ = 1 << 7;
-        // output in descending order
-        // const DESC  = 8;
-        // // output in ascending order
-        // const ASC  = 16;
-        // Both start and stop
-        // const BOTH  = QueryPlanFlags::START.bits() | QueryPlanFlags::STOP.bits();
 
-        const ALL_DISTANCE = Self::DISTANCE_EQ.bits() | Self::DISTANCE_GT.bits() | Self::DISTANCE_GTE.bits() | Self::DISTANCE_LT.bits() | Self::DISTANCE_LTE.bits();
+        // The distance column is constrained. Does not have an argument
+        const DISTANCE = 1 << 8;
+
+        const DISTANCE_MIN = Self::DISTANCE_EQ.bits() | Self::DISTANCE_GT.bits() | Self::DISTANCE_GTE.bits();
+        const DISTANCE_MAX = Self::DISTANCE_EQ.bits() | Self::DISTANCE_LT.bits() | Self::DISTANCE_LTE.bits();
+    }
+}
+
+impl QueryPlanFlags {
+    pub const ARGS: [QueryPlanFlags; 8] = [
+        QueryPlanFlags::DISTANCE_EQ,
+        QueryPlanFlags::DISTANCE_LT,
+        QueryPlanFlags::DISTANCE_LTE,
+        QueryPlanFlags::DISTANCE_GT,
+        QueryPlanFlags::DISTANCE_GTE,
+        QueryPlanFlags::GEOMETRY_EQ,
+        QueryPlanFlags::GEOMETRY_MATCH,
+        QueryPlanFlags::ID_EQ,
+    ];
+
+    /// The flags which have an argument, in argument order
+    pub fn iter_args(self) -> impl Iterator<Item = QueryPlanFlags> {
+        Self::ARGS.into_iter().filter(move |m| self.contains(*m))
     }
 }
 

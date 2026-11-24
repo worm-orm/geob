@@ -8,9 +8,10 @@ use crate::{
 };
 use alloc::vec::Vec;
 use geo_traits::{
-    CoordTrait, GeometryCollectionTrait, LineStringTrait, MultiLineStringTrait, MultiPointTrait,
-    MultiPolygonTrait, PointTrait, PolygonTrait, UnimplementedLine, UnimplementedRect,
-    UnimplementedTriangle, to_geo::ToGeoRect,
+    CoordTrait, GeometryCollectionTrait, LineStringTrait, LineTrait, MultiLineStringTrait,
+    MultiPointTrait, MultiPolygonTrait, PointTrait, PolygonTrait, UnimplementedLine,
+    UnimplementedRect, UnimplementedTriangle,
+    to_geo::{ToGeoRect, ToGeoTriangle},
 };
 use udled::bytes::Endian;
 
@@ -54,7 +55,8 @@ fn process_inner<T: geo_traits::GeometryTrait<T = f64>, W: BinaryWriter>(
                 GeoType::Point.write(output, endian)?;
             }
 
-            let (x, y) = point.coord().unwrap().x_y();
+            // Like WKB, empty points are encoded as NaN
+            let (x, y) = point.coord().map_or((f64::NAN, f64::NAN), |c| c.x_y());
             x.write(output, endian)?;
             y.write(output, endian)?;
         }
@@ -123,7 +125,7 @@ fn process_inner<T: geo_traits::GeometryTrait<T = f64>, W: BinaryWriter>(
         }
         geo_traits::GeometryType::GeometryCollection(col) => {
             if top {
-                GeoType::MultiPolygon.write(output, endian)?;
+                GeoType::Collection.write(output, endian)?;
             }
 
             (col.num_geometries() as u32).write(output, endian)?;
@@ -136,8 +138,22 @@ fn process_inner<T: geo_traits::GeometryTrait<T = f64>, W: BinaryWriter>(
             let polygon = rect.to_rect().to_polygon();
             process_inner(&polygon, output, endian, top)?;
         }
-        geo_traits::GeometryType::Triangle(_) => todo!(),
-        geo_traits::GeometryType::Line(_) => todo!(),
+        geo_traits::GeometryType::Triangle(triangle) => {
+            let polygon = triangle.to_triangle().to_polygon();
+            process_inner(&polygon, output, endian, top)?;
+        }
+        geo_traits::GeometryType::Line(line) => {
+            if top {
+                GeoType::LineString.write(output, endian)?;
+            }
+            2u32.write(output, endian)?;
+
+            for c in line.coords() {
+                let (x, y) = c.x_y();
+                x.write(output, endian)?;
+                y.write(output, endian)?;
+            }
+        }
     };
 
     Ok(())

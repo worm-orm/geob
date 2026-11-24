@@ -1,9 +1,16 @@
-use std::{marker::PhantomData, mem::transmute};
+use std::{marker::PhantomData, vec};
 
 use geob::Geob;
-use rusqlite::{ffi, vtab::VTabCursor};
+use rusqlite::{
+    ffi,
+    types::{Null, Value},
+    vtab::{Filters, VTabCursor},
+};
 
-use crate::index::{tree::Query, types::QueryPlanFlags};
+use crate::index::{
+    tree::{Filter, Row},
+    types::{DISTANCE_IDX, GEO_IDX, ID_IDX, QueryPlanFlags},
+};
 
 use super::SpartialIndex;
 
@@ -11,8 +18,8 @@ use super::SpartialIndex;
 pub struct SpartialIndexCursor<'vtab> {
     base: ffi::sqlite3_vtab_cursor,
     phantom: PhantomData<&'vtab SpartialIndex>,
-    iter: Option<Box<dyn Iterator<Item = (u64, Geob)> + 'vtab>>,
-    next: Option<(u64, Geob)>,
+    rows: vec::IntoIter<Row>,
+    next: Option<Row>,
 }
 
 impl<'vtab> SpartialIndexCursor<'vtab> {
@@ -20,7 +27,7 @@ impl<'vtab> SpartialIndexCursor<'vtab> {
         SpartialIndexCursor {
             base: ffi::sqlite3_vtab_cursor::default(),
             phantom: PhantomData,
-            iter: None,
+            rows: Vec::new().into_iter(),
             next: None,
         }
     }
@@ -29,6 +36,72 @@ impl<'vtab> SpartialIndexCursor<'vtab> {
     fn vtab(&self) -> &SpartialIndex {
         unsafe { &*(self.base.pVtab as *const SpartialIndex) }
     }
+
+    fn select(&self, flags: QueryPlanFlags, args: &Filters<'_>) -> rusqlite::Result<Vec<Row>> {
+        let mut geometry = None;
+        let mut pattern = None;
+        let mut id = None;
+        let (mut min, mut max) = (f64::NEG_INFINITY, f64::INFINITY);
+
+        // Same order as the arguments were assigned in best_index
+        for (i, flag) in flags.iter_args().enumerate() {
+            match flag {
+                QueryPlanFlags::GEOMETRY_EQ | QueryPlanFlags::GEOMETRY_MATCH => {
+                    // Nothing equals or matches NULL
+                    let Some(geo) = args.get::<Option<Geob>>(i)? else {
+                        return Ok(Vec::new());
+                    };
+                    if flag == QueryPlanFlags::GEOMETRY_EQ {
+                        geometry = Some(geo);
+                    } else {
+                        pattern = Some(geo);
+                    }
+                }
+                // The remaining are also checked by SQLite, so
+                // values of other types can be ignored.
+                QueryPlanFlags::ID_EQ => {
+                    if let Value::Integer(value) = args.get(i)? {
+                        id = Some(value);
+                    }
+                }
+                _ => {
+                    let value = match args.get(i)? {
+                        Value::Integer(value) => value as f64,
+                        Value::Real(value) => value,
+                        _ => continue,
+                    };
+                    if flag.intersects(QueryPlanFlags::DISTANCE_MIN) {
+                        min = min.max(value);
+                    }
+                    if flag.intersects(QueryPlanFlags::DISTANCE_MAX) {
+                        max = max.min(value);
+                    }
+                }
+            }
+        }
+
+        let filter = if flags.contains(QueryPlanFlags::DISTANCE) {
+            let from = geometry.ok_or_else(super::missing_geometry)?;
+            Filter::Distance { from, min, max }
+        } else if let Some(geo) = geometry {
+            Filter::Equal(geo)
+        } else if let Some(geo) = &pattern {
+            Filter::Match(geo.clone())
+        } else {
+            Filter::All
+        };
+
+        let vtab = self.vtab();
+        let mut rows = vtab.tree.select(vtab.srid, filter, id)?;
+
+        // MATCH in combination with one of the others
+        if let Some(pattern) = pattern {
+            let rect = pattern.geometry().bbox();
+            rows.retain(|m| rect.contains(&m.geometry.geometry().bbox()));
+        }
+
+        Ok(rows)
+    }
 }
 
 unsafe impl<'vtab> VTabCursor for SpartialIndexCursor<'vtab> {
@@ -36,50 +109,18 @@ unsafe impl<'vtab> VTabCursor for SpartialIndexCursor<'vtab> {
         &mut self,
         idx_num: std::ffi::c_int,
         _idx_str: Option<&str>,
-        args: &rusqlite::vtab::Filters<'_>,
+        args: &Filters<'_>,
     ) -> rusqlite::Result<()> {
-        let idx_num = QueryPlanFlags::from_bits_truncate(idx_num);
-        let mut i = 0;
+        let flags = QueryPlanFlags::from_bits_truncate(idx_num);
 
-        let mut query = Query::default();
-
-        if idx_num.contains(QueryPlanFlags::DISTANCE_EQ) {
-            query.distance_eq = Some(args.get(i)?);
-            i += 1;
-        }
-
-        if idx_num.contains(QueryPlanFlags::DISTANCE_LT) {
-            query.distance_lt = Some(args.get(i)?);
-            i += 1;
-        }
-
-        if idx_num.contains(QueryPlanFlags::DISTANCE_GT) {
-            query.distance_gt = Some(args.get(i)?);
-            i += 1;
-        }
-
-        if idx_num.contains(QueryPlanFlags::GEOMETRY_EQ) {
-            query.geometry_eq = Some(args.get(i)?);
-            i += 1;
-        }
-
-        if idx_num.contains(QueryPlanFlags::GEMETRY_IN) {
-            query.geometry_match = Some(args.get(i)?);
-            i += 1;
-        }
-        #[allow(unused)]
-        if idx_num.contains(QueryPlanFlags::ID_EQ) {
-            query.id_eq = Some(args.get(i)?);
-            i += 1;
-        }
-
-        self.iter = Some(unsafe { transmute(self.vtab().tree.select(self.vtab().srid, query)?) });
-        self.next = self.iter.as_mut().unwrap().next();
+        self.next = None;
+        self.rows = self.select(flags, args)?.into_iter();
+        self.next = self.rows.next();
         Ok(())
     }
 
     fn next(&mut self) -> rusqlite::Result<()> {
-        self.next = self.iter.as_mut().and_then(|m| m.next());
+        self.next = self.rows.next();
         Ok(())
     }
 
@@ -92,24 +133,19 @@ unsafe impl<'vtab> VTabCursor for SpartialIndexCursor<'vtab> {
         ctx: &mut rusqlite::vtab::Context,
         i: std::ffi::c_int,
     ) -> rusqlite::Result<()> {
-        let Some(next) = &self.next else {
+        let Some(row) = &self.next else {
             return Ok(());
         };
 
         match i {
-            0 => {
-                ctx.set_result(&next.0)?;
-            }
-
-            1 => {
-                ctx.set_result(&next.1)?;
-            }
-            _ => {}
+            ID_IDX => ctx.set_result(&row.id),
+            GEO_IDX => ctx.set_result(&row.geometry),
+            DISTANCE_IDX => ctx.set_result(&row.distance),
+            _ => ctx.set_result(&Null),
         }
-        Ok(())
     }
 
     fn rowid(&self) -> rusqlite::Result<i64> {
-        Ok(self.next.as_ref().map(|m| m.0).unwrap_or_default() as _)
+        Ok(self.next.as_ref().map(|m| m.id).unwrap_or_default())
     }
 }
