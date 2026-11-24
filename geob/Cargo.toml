@@ -1,6 +1,6 @@
 [package]
 name = "geob"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 
@@ -9,6 +9,7 @@ edition = "2024"
 geo-traits = ["dep:geo-traits"]
 proj = ["dep:proj"]
 sqlite = ["rusqlite"]
+postgres = ["dep:postgres-types", "dep:bytes"]
 rstar = ["dep:rstar", "geo-traits", "dep:geo", "geo-types/rstar_0_13"]
 serde = ["dep:serde", "geo-traits", "geo-types/serde"]
 
@@ -26,10 +27,21 @@ proj = { version = "0.31", features = [
 rusqlite = { workspace = true, optional = true }
 rstar = { workspace = true, optional = true }
 
+postgres-types = { version = "0.2", optional = true }
+bytes = { version = "1", optional = true }
+
 geo = { workspace = true, optional = true }
 geo-types = { workspace = true, features = [], optional = true }
 
 serde = { version = "1", optional = true }
+
+[dev-dependencies]
+tokio-postgres = { version = "0.7" }
+tokio = { version = "1", features = ["rt"] }
+
+[[test]]
+name = "postgres"
+required-features = ["postgres"]
 
 [[example]]
 path = "examples/geob.rs"

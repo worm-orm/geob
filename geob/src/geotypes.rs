@@ -1,169 +1,177 @@
 use crate::{
     GeoType, Geob, SRID,
     types::{
-        CollectionRef, CoordRef, GeometryRef, LineStringRef, MultiLineStringRef, MultiPointRef,
-        MultiPolygonRef, PointRef, PolygonRef,
+        CollectionRef, CoordRef, Dims, GeometryRef, LineStringRef, MultiLineStringRef,
+        MultiPointRef, MultiPolygonRef, PointRef, PolygonRef,
+        header::{Flavor, Header},
     },
     writer::{BinaryWriter, ToBytes},
 };
 use alloc::vec::Vec;
 use geo_traits::{
-    CoordTrait, GeometryCollectionTrait, LineStringTrait, LineTrait, MultiLineStringTrait,
-    MultiPointTrait, MultiPolygonTrait, PointTrait, PolygonTrait, UnimplementedLine,
-    UnimplementedRect, UnimplementedTriangle,
-    to_geo::{ToGeoRect, ToGeoTriangle},
+    CoordTrait, Dimensions, GeometryCollectionTrait, GeometryTrait, GeometryType, LineStringTrait,
+    LineTrait, MultiLineStringTrait, MultiPointTrait, MultiPolygonTrait, PointTrait, PolygonTrait,
+    RectTrait, TriangleTrait, UnimplementedLine, UnimplementedRect, UnimplementedTriangle,
 };
 use udled::bytes::Endian;
 
-impl Geob {
-    pub fn from_geo_type<T: geo_traits::GeometryTrait<T = f64>>(geo: &T, srid: SRID) -> Geob {
-        let mut output = Vec::<u8>::new();
-        process(geo, srid.into(), Endian::native(), &mut output).unwrap();
-        Geob::new(output)
+impl From<Dims> for Dimensions {
+    fn from(value: Dims) -> Self {
+        match value {
+            Dims::Xy => Dimensions::Xy,
+            Dims::Xyz => Dimensions::Xyz,
+            Dims::Xym => Dimensions::Xym,
+            Dims::Xyzm => Dimensions::Xyzm,
+        }
     }
 }
 
-fn process<T: geo_traits::GeometryTrait<T = f64>, W: BinaryWriter>(
-    geo: &T,
-    srid: u32,
-    endian: Endian,
-    output: &mut W,
-) -> Result<(), W::Error> {
-    let bo = match endian {
-        Endian::Big => 0u8,
-        Endian::Lt => 1u8,
-    };
-
-    output.write_u8(bo)?;
-
-    srid.write(output, endian)?;
-
-    process_inner(geo, output, endian, true)?;
-
-    Ok(())
+impl From<Dimensions> for Dims {
+    fn from(value: Dimensions) -> Self {
+        match value {
+            Dimensions::Xyz | Dimensions::Unknown(3) => Dims::Xyz,
+            Dimensions::Xym => Dims::Xym,
+            Dimensions::Xyzm | Dimensions::Unknown(4) => Dims::Xyzm,
+            Dimensions::Xy | Dimensions::Unknown(_) => Dims::Xy,
+        }
+    }
 }
 
-fn process_inner<T: geo_traits::GeometryTrait<T = f64>, W: BinaryWriter>(
-    geo: &T,
-    output: &mut W,
+impl Geob {
+    pub fn from_geo_type<T: GeometryTrait<T = f64>>(geo: &T, srid: SRID) -> Geob {
+        let mut encoder = Encoder {
+            out: Vec::<u8>::new(),
+            endian: Endian::native(),
+            dims: geo.dim().into(),
+        };
+        let srid = (srid != SRID::UNKNOWN).then_some(srid);
+        let Ok(()) = encoder.geometry(geo, srid);
+        Geob::new(encoder.out)
+    }
+}
+
+struct Encoder<W> {
+    out: W,
     endian: Endian,
-    top: bool,
-) -> Result<(), W::Error> {
-    match geo.as_type() {
-        geo_traits::GeometryType::Point(point) => {
-            if top {
-                GeoType::Point.write(output, endian)?;
-            }
+    dims: Dims,
+}
 
-            // Like WKB, empty points are encoded as NaN
-            let (x, y) = point.coord().map_or((f64::NAN, f64::NAN), |c| c.x_y());
-            x.write(output, endian)?;
-            y.write(output, endian)?;
+impl<W: BinaryWriter> Encoder<W> {
+    fn header(&mut self, ty: GeoType, srid: Option<SRID>) -> Result<(), W::Error> {
+        Header {
+            endian: self.endian,
+            ty,
+            dims: self.dims,
+            srid,
         }
-        geo_traits::GeometryType::LineString(line) => {
-            if top {
-                GeoType::LineString.write(output, endian)?;
-            }
-            (line.num_coords() as u32).write(output, endian)?;
+        .write(&mut self.out, Flavor::Extended)
+    }
 
-            for c in line.coords() {
-                let (x, y) = c.x_y();
-                x.write(output, endian)?;
-                y.write(output, endian)?;
+    fn len(&mut self, len: usize) -> Result<(), W::Error> {
+        (len as u32).write(&mut self.out, self.endian)
+    }
+
+    fn ordinate(&mut self, value: f64) -> Result<(), W::Error> {
+        value.write(&mut self.out, self.endian)
+    }
+
+    fn coord(&mut self, coord: &impl CoordTrait<T = f64>) -> Result<(), W::Error> {
+        for i in 0..self.dims.len() {
+            self.ordinate(coord.nth(i).unwrap_or(f64::NAN))?;
+        }
+        Ok(())
+    }
+
+    fn line(&mut self, line: &impl LineStringTrait<T = f64>) -> Result<(), W::Error> {
+        self.len(line.num_coords())?;
+        line.coords().try_for_each(|m| self.coord(&m))
+    }
+
+    fn geometry<T: GeometryTrait<T = f64>>(
+        &mut self,
+        geo: &T,
+        srid: Option<SRID>,
+    ) -> Result<(), W::Error> {
+        match geo.as_type() {
+            GeometryType::Point(point) => {
+                self.header(GeoType::Point, srid)?;
+                match point.coord() {
+                    Some(coord) => self.coord(&coord),
+                    // An empty point is encoded as NaN
+                    None => (0..self.dims.len()).try_for_each(|_| self.ordinate(f64::NAN)),
+                }
+            }
+            GeometryType::LineString(line) => {
+                self.header(GeoType::LineString, srid)?;
+                self.line(line)
+            }
+            GeometryType::Polygon(polygon) => {
+                self.header(GeoType::Polygon, srid)?;
+                let exterior = polygon.exterior();
+                self.len(exterior.is_some() as usize + polygon.num_interiors())?;
+                if let Some(ring) = exterior {
+                    self.line(&ring)?;
+                }
+                polygon.interiors().try_for_each(|m| self.line(&m))
+            }
+            GeometryType::MultiPoint(m) => {
+                self.header(GeoType::MultiPoint, srid)?;
+                self.len(m.num_points())?;
+                m.points().try_for_each(|m| self.geometry(&m, None))
+            }
+            GeometryType::MultiLineString(m) => {
+                self.header(GeoType::MultiLineString, srid)?;
+                self.len(m.num_line_strings())?;
+                m.line_strings().try_for_each(|m| self.geometry(&m, None))
+            }
+            GeometryType::MultiPolygon(m) => {
+                self.header(GeoType::MultiPolygon, srid)?;
+                self.len(m.num_polygons())?;
+                m.polygons().try_for_each(|m| self.geometry(&m, None))
+            }
+            GeometryType::GeometryCollection(m) => {
+                self.header(GeoType::Collection, srid)?;
+                self.len(m.num_geometries())?;
+                m.geometries().try_for_each(|m| self.geometry(&m, None))
+            }
+            GeometryType::Rect(rect) => {
+                self.header(GeoType::Polygon, srid)?;
+                let (x1, y1) = rect.min().x_y();
+                let (x2, y2) = rect.max().x_y();
+                self.len(1)?;
+                self.len(5)?;
+                for (x, y) in [(x2, y1), (x2, y2), (x1, y2), (x1, y1), (x2, y1)] {
+                    self.ordinate(x)?;
+                    self.ordinate(y)?;
+                    // Not defined for the corners
+                    for _ in 2..self.dims.len() {
+                        self.ordinate(f64::NAN)?;
+                    }
+                }
+                Ok(())
+            }
+            GeometryType::Triangle(triangle) => {
+                self.header(GeoType::Polygon, srid)?;
+                self.len(1)?;
+                self.len(4)?;
+                let coords = triangle.coords();
+                coords.iter().try_for_each(|m| self.coord(m))?;
+                self.coord(&coords[0])
+            }
+            GeometryType::Line(line) => {
+                self.header(GeoType::LineString, srid)?;
+                self.len(2)?;
+                line.coords().iter().try_for_each(|m| self.coord(m))
             }
         }
-        geo_traits::GeometryType::Polygon(polygon) => {
-            if top {
-                GeoType::Polygon.write(output, endian)?;
-            }
-
-            let has_ext = polygon.exterior().is_some();
-            let num = if has_ext { 1 } else { 0 } + polygon.num_interiors();
-
-            (num as u32).write(output, endian)?;
-
-            if let Some(ext) = polygon.exterior() {
-                process_inner(&ext, output, endian, false)?;
-            }
-
-            for i in polygon.interiors() {
-                process_inner(&i, output, endian, false)?;
-            }
-        }
-        geo_traits::GeometryType::MultiPoint(mp) => {
-            if top {
-                GeoType::MultiPoint.write(output, endian)?;
-            }
-
-            (mp.num_points() as u32).write(output, endian)?;
-
-            for point in mp.points() {
-                process_inner(&point, output, endian, false)?;
-            }
-        }
-        geo_traits::GeometryType::MultiLineString(ml) => {
-            if top {
-                GeoType::MultiLineString.write(output, endian)?;
-            }
-
-            (ml.num_line_strings() as u32).write(output, endian)?;
-
-            for point in ml.line_strings() {
-                process_inner(&point, output, endian, false)?;
-            }
-        }
-        geo_traits::GeometryType::MultiPolygon(mp) => {
-            if top {
-                GeoType::MultiPolygon.write(output, endian)?;
-            }
-
-            (mp.num_polygons() as u32).write(output, endian)?;
-
-            for point in mp.polygons() {
-                process_inner(&point, output, endian, false)?;
-            }
-        }
-        geo_traits::GeometryType::GeometryCollection(col) => {
-            if top {
-                GeoType::Collection.write(output, endian)?;
-            }
-
-            (col.num_geometries() as u32).write(output, endian)?;
-
-            for point in col.geometries() {
-                process_inner(&point, output, endian, true)?;
-            }
-        }
-        geo_traits::GeometryType::Rect(rect) => {
-            let polygon = rect.to_rect().to_polygon();
-            process_inner(&polygon, output, endian, top)?;
-        }
-        geo_traits::GeometryType::Triangle(triangle) => {
-            let polygon = triangle.to_triangle().to_polygon();
-            process_inner(&polygon, output, endian, top)?;
-        }
-        geo_traits::GeometryType::Line(line) => {
-            if top {
-                GeoType::LineString.write(output, endian)?;
-            }
-            2u32.write(output, endian)?;
-
-            for c in line.coords() {
-                let (x, y) = c.x_y();
-                x.write(output, endian)?;
-                y.write(output, endian)?;
-            }
-        }
-    };
-
-    Ok(())
+    }
 }
 
 impl<'input> CoordTrait for CoordRef<'input> {
     type T = f64;
 
     fn dim(&self) -> geo_traits::Dimensions {
-        geo_traits::Dimensions::Xy
+        self.dims().into()
     }
 
     fn x(&self) -> Self::T {
@@ -175,11 +183,7 @@ impl<'input> CoordTrait for CoordRef<'input> {
     }
 
     fn nth_or_panic(&self, n: usize) -> Self::T {
-        match n {
-            0 => self.x(),
-            1 => self.y(),
-            _ => panic!("invalid range"),
-        }
+        self.ordinate(n)
     }
 }
 
@@ -239,7 +243,7 @@ macro_rules! geo {
                 Self: 'a;
 
             fn dim(&self) -> geo_traits::Dimensions {
-                geo_traits::Dimensions::Xy
+                self.dims().into()
             }
 
             fn as_type(
@@ -326,7 +330,7 @@ impl<'input> geo_traits::MultiPolygonTrait for MultiPolygonRef<'input> {
     }
 
     unsafe fn polygon_unchecked(&self, i: usize) -> Self::InnerPolygonType<'_> {
-        self.get(i).map(PolygonRef).unwrap()
+        self.get(i).unwrap()
     }
 }
 
@@ -343,7 +347,7 @@ impl<'input> geo_traits::MultiPointTrait for MultiPointRef<'input> {
     }
 
     unsafe fn point_unchecked(&self, i: usize) -> Self::InnerPointType<'_> {
-        self.get(i).map(PointRef).unwrap()
+        self.get(i).unwrap()
     }
 }
 
@@ -360,7 +364,7 @@ impl<'input> geo_traits::MultiLineStringTrait for MultiLineStringRef<'input> {
     }
 
     unsafe fn line_string_unchecked(&self, i: usize) -> Self::InnerLineStringType<'_> {
-        self.get(i).map(LineStringRef).unwrap()
+        self.get(i).unwrap()
     }
 }
 
@@ -437,7 +441,7 @@ impl<'input> geo_traits::GeometryTrait for GeometryRef<'input> {
         Self: 'a;
 
     fn dim(&self) -> geo_traits::Dimensions {
-        geo_traits::Dimensions::Xy
+        self.dims().into()
     }
 
     fn as_type(

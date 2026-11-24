@@ -1,13 +1,10 @@
-use udled::{
-    Input,
-    bytes::{Endian, FromBytes, FromBytesExt},
-};
-
 use crate::{
     GeoType,
     types::{
-        LineStringRef, MultiLineStringRef, MultiPointRef, MultiPolygonRef, Point, PointRef,
-        PolygonRef, collection::CollectionRef,
+        CollectionRef, CoordRef, CoordSeqRef, LineStringRef, MultiCoordSeqRef, MultiLineStringRef,
+        MultiPointRef, MultiPolygonRef, Point, PointRef, PolygonRef,
+        header::{Dims, Header},
+        layout,
     },
 };
 
@@ -23,8 +20,59 @@ pub enum GeometryRef<'a> {
 }
 
 impl<'a> GeometryRef<'a> {
-    pub fn validate(bytes: &[u8], endian: Endian) -> Result<(), udled::Error> {
-        Input::new(bytes).eat(GeometryRef::byteorder(endian))
+    /// `bytes` must be measured
+    pub(crate) fn new(bytes: &'a [u8]) -> Option<GeometryRef<'a>> {
+        let header = Header::parse(bytes)?;
+        let data = bytes.get(header.len()..)?;
+        let Header {
+            endian, ty, dims, ..
+        } = header;
+
+        Some(match ty {
+            GeoType::Point => GeometryRef::Point(PointRef(CoordRef::new(data, endian, dims))),
+            GeoType::LineString => {
+                GeometryRef::LineString(LineStringRef(CoordSeqRef::new(data, endian, dims)))
+            }
+            GeoType::Polygon => {
+                GeometryRef::Polygon(PolygonRef(MultiCoordSeqRef::new(data, endian, dims)))
+            }
+            GeoType::MultiPoint => GeometryRef::MultiPoint(MultiPointRef::new(data, &header)),
+            GeoType::MultiLineString => {
+                GeometryRef::MultiLineString(MultiLineStringRef::new(data, &header))
+            }
+            GeoType::MultiPolygon => GeometryRef::MultiPolygon(MultiPolygonRef::new(data, &header)),
+            GeoType::Collection => GeometryRef::Collection(CollectionRef::new(data, &header)),
+        })
+    }
+
+    /// Check that bytes is a valid EWKB, WKB or ISO WKB geometry
+    pub fn validate(bytes: &[u8]) -> Result<(), udled::Error> {
+        layout::validate(bytes)
+    }
+
+    pub fn dims(&self) -> Dims {
+        match self {
+            GeometryRef::Point(m) => m.dims(),
+            GeometryRef::LineString(m) => m.dims(),
+            GeometryRef::MultiPoint(m) => m.dims(),
+            GeometryRef::MultiLineString(m) => m.dims(),
+            GeometryRef::Polygon(m) => m.dims(),
+            GeometryRef::MultiPolygon(m) => m.dims(),
+            GeometryRef::Collection(m) => m.dims(),
+        }
+    }
+
+    /// True if there are no coordinates
+    pub fn is_empty(&self) -> bool {
+        match self {
+            GeometryRef::Point(m) => m.is_empty(),
+            GeometryRef::LineString(m) => m.len() == 0,
+            GeometryRef::MultiPoint(m) => m.iter().all(|m| m.is_empty()),
+            GeometryRef::MultiLineString(m) => m.iter().all(|m| m.len() == 0),
+            GeometryRef::Polygon(m) => m.iter().all(|m| m.len() == 0),
+            GeometryRef::MultiPolygon(m) => m.iter().all(|m| m.iter().all(|m| m.len() == 0)),
+            GeometryRef::Collection(m) => m.iter().all(|m| m.is_empty()),
+        }
     }
 
     pub fn is(&self, ty: GeoType) -> bool {
@@ -50,55 +98,6 @@ impl<'a> GeometryRef<'a> {
             GeometryRef::MultiPolygon(_) => GeoType::MultiPolygon,
             GeometryRef::Collection(_) => GeoType::Collection,
         }
-    }
-}
-
-impl<'a> FromBytes<'a, &'a [u8]> for GeometryRef<'a> {
-    fn parse(
-        reader: &mut udled::Reader<'_, 'a, &'a [u8]>,
-        byteorder: udled::bytes::Endian,
-    ) -> udled::Result<Self> {
-        let ty = reader.parse(GeoType::byteorder(byteorder))?.value;
-
-        let geo = match ty {
-            GeoType::Point => GeometryRef::Point(
-                reader
-                    .parse(PointRef::byteorder(byteorder))
-                    .map(|i| i.value)?,
-            ),
-            GeoType::LineString => GeometryRef::LineString(
-                reader
-                    .parse(LineStringRef::byteorder(byteorder))
-                    .map(|i| i.value)?,
-            ),
-            GeoType::Polygon => GeometryRef::Polygon(
-                reader
-                    .parse(PolygonRef::byteorder(byteorder))
-                    .map(|i| i.value)?,
-            ),
-            GeoType::MultiPoint => GeometryRef::MultiPoint(
-                reader
-                    .parse(MultiPointRef::byteorder(byteorder))
-                    .map(|i| i.value)?,
-            ),
-            GeoType::MultiLineString => GeometryRef::MultiLineString(
-                reader
-                    .parse(MultiLineStringRef::byteorder(byteorder))
-                    .map(|i| i.value)?,
-            ),
-            GeoType::MultiPolygon => GeometryRef::MultiPolygon(
-                reader
-                    .parse(MultiPolygonRef::byteorder(byteorder))
-                    .map(|i| i.value)?,
-            ),
-            GeoType::Collection => GeometryRef::Collection(
-                reader
-                    .parse(CollectionRef::byteorder(byteorder))
-                    .map(|i| i.value)?,
-            ),
-        };
-
-        Ok(geo)
     }
 }
 

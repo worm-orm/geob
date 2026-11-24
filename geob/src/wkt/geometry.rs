@@ -1,41 +1,20 @@
-use alloc::boxed::Box;
-use udled::{AsBytes, AsChar, Buffer, Reader, bytes::Endian};
+use udled::{AsBytes, AsChar, Buffer, Reader};
 
 use crate::{
     GeoType,
-    types::layout::MAX_DEPTH,
+    types::{header::Dims, layout::MAX_DEPTH},
     wkt::{
-        common::{parse_list, ws_opt},
-        point::{parse_coords, parse_multi_point, parse_point},
-        polygon::{parse_multi_polygon, parse_rings},
+        common::{number, parse_list, ws_opt},
+        output::Output,
     },
-    writer::{BinaryWriter, ToBytes},
 };
 
-pub fn parse_geometry<'input, B, W>(
+pub fn parse_geometry<'input, B>(
     reader: &mut Reader<'_, 'input, B>,
-    output: &mut W,
-    endian: Endian,
-) -> udled::Result<()>
-where
-    W: BinaryWriter,
-    W::Error: Into<Box<dyn core::error::Error + Send + Sync>>,
-    B: Buffer<'input>,
-    B::Item: AsChar,
-    B::Source: AsBytes<'input>,
-{
-    parse_geometry_inner(reader, output, endian, 0)
-}
-
-fn parse_geometry_inner<'input, B, W>(
-    reader: &mut Reader<'_, 'input, B>,
-    output: &mut W,
-    endian: Endian,
+    output: &mut Output,
     depth: usize,
 ) -> udled::Result<()>
 where
-    W: BinaryWriter,
-    W::Error: Into<Box<dyn core::error::Error + Send + Sync>>,
     B: Buffer<'input>,
     B::Item: AsChar,
     B::Source: AsBytes<'input>,
@@ -56,21 +35,125 @@ where
     reader.eat(name)?;
     ws_opt(reader)?;
 
-    ty.write(output, endian).map_err(|err| reader.error(err))?;
+    let tag = [("ZM", Dims::Xyzm), ("Z", Dims::Xyz), ("M", Dims::Xym)]
+        .into_iter()
+        .find(|(tag, _)| reader.is(*tag));
+
+    if let Some((tag, dims)) = tag {
+        reader.eat(tag)?;
+        ws_opt(reader)?;
+        if !output.set_dims(dims) {
+            return Err(reader.error("Mixed dimensions"));
+        }
+    }
+
+    output.header(ty);
 
     match ty {
-        GeoType::Point => parse_point(reader, output, endian),
-        GeoType::LineString => parse_coords(reader, output, endian),
-        GeoType::MultiPoint => parse_multi_point(reader, output, endian),
-        GeoType::Polygon | GeoType::MultiLineString => parse_rings(reader, output, endian),
-        GeoType::MultiPolygon => parse_multi_polygon(reader, output, endian),
+        GeoType::Point => parse_point(reader, output),
+        GeoType::LineString => parse_coords(reader, output),
+        GeoType::Polygon => parse_rings(reader, output),
+        GeoType::MultiPoint => parse_list(reader, output, |reader, output| {
+            output.header(GeoType::Point);
+            // Both `(1 2, 3 4)` and `((1 2), (3 4))`
+            if reader.is('(') || reader.is("EMPTY") {
+                parse_point(reader, output)
+            } else {
+                parse_coord(reader, output)
+            }
+        }),
+        GeoType::MultiLineString => parse_list(reader, output, |reader, output| {
+            output.header(GeoType::LineString);
+            parse_coords(reader, output)
+        }),
+        GeoType::MultiPolygon => parse_list(reader, output, |reader, output| {
+            output.header(GeoType::Polygon);
+            parse_rings(reader, output)
+        }),
         GeoType::Collection => {
             if depth >= MAX_DEPTH {
                 return Err(reader.error("Collections nested too deep"));
             }
-            parse_list(reader, output, endian, |reader, output| {
-                parse_geometry_inner(reader, output, endian, depth + 1)
+            parse_list(reader, output, |reader, output| {
+                parse_geometry(reader, output, depth + 1)
             })
         }
     }
+}
+
+fn parse_point<'input, B>(
+    reader: &mut Reader<'_, 'input, B>,
+    output: &mut Output,
+) -> udled::Result<()>
+where
+    B: Buffer<'input>,
+    B::Item: AsChar,
+    B::Source: AsBytes<'input>,
+{
+    if reader.is("EMPTY") {
+        reader.eat("EMPTY")?;
+        output.empty_point();
+        return Ok(());
+    }
+
+    reader.eat('(')?;
+    ws_opt(reader)?;
+    parse_coord(reader, output)?;
+    ws_opt(reader)?;
+    reader.eat(')')
+}
+
+fn parse_coord<'input, B>(
+    reader: &mut Reader<'_, 'input, B>,
+    output: &mut Output,
+) -> udled::Result<()>
+where
+    B: Buffer<'input>,
+    B::Item: AsChar,
+{
+    let mut ordinates = [0.; 4];
+    let mut len = 0;
+
+    loop {
+        if len == ordinates.len() {
+            return Err(reader.error("Too many ordinates"));
+        }
+        ordinates[len] = number(reader)?;
+        len += 1;
+
+        ws_opt(reader)?;
+        if reader.is(',') || reader.is(')') {
+            break;
+        }
+    }
+
+    if !output.coord(&ordinates[..len]) {
+        return Err(reader.error("Invalid number of ordinates"));
+    }
+
+    Ok(())
+}
+
+fn parse_coords<'input, B>(
+    reader: &mut Reader<'_, 'input, B>,
+    output: &mut Output,
+) -> udled::Result<()>
+where
+    B: Buffer<'input>,
+    B::Item: AsChar,
+    B::Source: AsBytes<'input>,
+{
+    parse_list(reader, output, parse_coord)
+}
+
+fn parse_rings<'input, B>(
+    reader: &mut Reader<'_, 'input, B>,
+    output: &mut Output,
+) -> udled::Result<()>
+where
+    B: Buffer<'input>,
+    B::Item: AsChar,
+    B::Source: AsBytes<'input>,
+{
+    parse_list(reader, output, parse_coords)
 }

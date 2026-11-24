@@ -113,3 +113,44 @@ fn transform() {
     );
     assert!(eval("ST_Transform('SRID=4326;POINT(12 55)', 999999)").is_err());
 }
+
+#[test]
+fn wkb() {
+    let hex = "0101000020E6100000000000000000F03F0000000000000040";
+    let same = |sql: &str, text: &str| {
+        assert_eq!(eval(sql).unwrap(), Value::Text(text.into()), "{sql}");
+    };
+    same("ST_AsHexEWKB('SRID=4326;POINT(1 2)')", hex);
+    same("hex(ST_AsEWKB('SRID=4326;POINT(1 2)'))", hex);
+    same(
+        "hex(ST_AsBinary('SRID=4326;POINT(1 2)'))",
+        "0101000000000000000000F03F0000000000000040",
+    );
+    same(
+        "hex(ST_AsBinary('POINT(1 2 3)'))",
+        "01E9030000000000000000F03F00000000000000400000000000000840",
+    );
+    same(&format!("ST_ToText('{hex}')"), "SRID=4326;POINT(1 2)");
+    same(
+        &format!("ST_ToText(ST_GeomFromEWKB(x'{hex}'))"),
+        "SRID=4326;POINT(1 2)",
+    );
+    same(
+        &format!("ST_ToText(ST_GeomFromWKB(x'{hex}', 3857))"),
+        "SRID=3857;POINT(1 2)",
+    );
+    same(
+        "ST_ToText(ST_GeomFromWKB(ST_AsBinary('SRID=1;POINT(1 2 3)'), 1))",
+        "SRID=1;POINT(1 2 3)",
+    );
+    assert!(eval("ST_GeomFromEWKB(x'0101')").is_err());
+    for f in [
+        "ST_AsEWKB(NULL)",
+        "ST_AsBinary(NULL)",
+        "ST_AsHexEWKB(NULL)",
+        "ST_GeomFromEWKB(NULL)",
+        "ST_GeomFromWKB(NULL, 1)",
+    ] {
+        assert_eq!(eval(f).unwrap(), Value::Null, "{f}");
+    }
+}

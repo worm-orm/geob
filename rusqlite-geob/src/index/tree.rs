@@ -9,13 +9,15 @@ use crate::index::types::GeometryType;
 pub struct PointEntry {
     id: i64,
     point: RStarPoint,
+    /// Kept for the Z and M ordinates
+    geometry: Geob,
 }
 
 impl PointEntry {
-    fn to_row(&self, srid: SRID, distance: Option<f64>) -> Row {
+    fn to_row(&self, distance: Option<f64>) -> Row {
         Row {
             id: self.id,
-            geometry: Geob::new_point(srid, self.point.x(), self.point.y()).unwrap(),
+            geometry: self.geometry.clone(),
             distance,
         }
     }
@@ -107,13 +109,18 @@ fn is_indexable(geo: &Geob) -> bool {
     rect.iter().all(|m| m.is_finite()) && rect[0] <= rect[2] && rect[1] <= rect[3]
 }
 
-fn point_entry(id: i64, geo: &Geob) -> rusqlite::Result<PointEntry> {
+fn to_point(geo: &Geob) -> rusqlite::Result<RStarPoint> {
     let GeometryRef::Point(point) = geo.geometry() else {
         return Err(module_error("Index requires a POINT geometry"));
     };
+    Ok(RStarPoint::new(point.x(), point.y()))
+}
+
+fn point_entry(id: i64, geometry: Geob) -> rusqlite::Result<PointEntry> {
     Ok(PointEntry {
         id,
-        point: RStarPoint::new(point.x(), point.y()),
+        point: to_point(&geometry)?,
+        geometry,
     })
 }
 
@@ -162,7 +169,7 @@ impl RStarTree {
             Self::Point(tree) => {
                 *tree = rstar::RTree::bulk_load(
                     items
-                        .map(|(id, geo)| point_entry(id, &geo))
+                        .map(|(id, geo)| point_entry(id, geo))
                         .collect::<Result<Vec<_>, _>>()?,
                 );
             }
@@ -177,7 +184,7 @@ impl RStarTree {
         }
 
         match self {
-            Self::Point(tree) => tree.insert(point_entry(id, &geo)?),
+            Self::Point(tree) => tree.insert(point_entry(id, geo)?),
             Self::Any(tree) => tree.insert(GeometryEntry { id, geometry: geo }),
         }
 
@@ -197,7 +204,7 @@ impl RStarTree {
             (Self::Point(tree), Filter::All) => tree
                 .iter()
                 .filter(|m| is_id(m.id))
-                .map(|m| m.to_row(srid, None))
+                .map(|m| m.to_row(None))
                 .collect(),
             (Self::Any(tree), Filter::All) => tree
                 .iter()
@@ -208,7 +215,7 @@ impl RStarTree {
             (Self::Point(tree), Filter::Equal(geo)) => tree
                 .locate_in_envelope(geo.envelope())
                 .filter(|m| is_id(m.id))
-                .map(|m| m.to_row(srid, None))
+                .map(|m| m.to_row(None))
                 .filter(|m| m.geometry == geo)
                 .collect(),
             (Self::Any(tree), Filter::Equal(geo)) => tree
@@ -222,7 +229,7 @@ impl RStarTree {
             (Self::Point(tree), Filter::Match(geo)) => tree
                 .locate_in_envelope(geo.envelope())
                 .filter(|m| is_id(m.id))
-                .map(|m| m.to_row(srid, None))
+                .map(|m| m.to_row(None))
                 .collect(),
             (Self::Any(tree), Filter::Match(geo)) => tree
                 .locate_in_envelope(geo.envelope())
@@ -233,7 +240,7 @@ impl RStarTree {
                 if from.srid() != srid {
                     return Err(module_error("SRID does not match the index"));
                 }
-                let from = point_entry(0, &from)?.point;
+                let from = to_point(&from)?;
                 let origin = geo::Point::new(from.x(), from.y());
 
                 let row = |m: &PointEntry| {
@@ -242,7 +249,7 @@ impl RStarTree {
                     }
                     let distance =
                         Haversine.distance(geo::Point::new(m.point.x(), m.point.y()), origin);
-                    (distance >= min && distance <= max).then(|| m.to_row(srid, Some(distance)))
+                    (distance >= min && distance <= max).then(|| m.to_row(Some(distance)))
                 };
 
                 let envelope = is_lon_lat(&tree.root().envelope())

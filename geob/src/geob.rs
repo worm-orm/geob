@@ -1,14 +1,19 @@
 use crate::{
     GeoType, SRID,
-    types::{ENDIAN_LEN, GeobParser, GeobRef, GeometryRef, LineStringRef, PointRef, PolygonRef},
-    util::{get_endian, read_u32, write_u32},
+    types::{
+        Dims, GeobRef, GeometryRef, LineStringRef, PointRef, PolygonRef,
+        encode::encode,
+        header::{Flavor, Header},
+        layout,
+    },
     wkt,
     writer::{BinaryWriter, ToBytes},
 };
-use alloc::{sync::Arc, vec::Vec};
-use core::fmt;
-use udled::{Input, bytes::Endian};
+use alloc::{string::String, sync::Arc, vec::Vec};
+use core::fmt::{self, Write as _};
+use udled::bytes::Endian;
 
+/// A geometry encoded as EWKB
 #[derive(Clone)]
 pub struct Geob(Arc<[u8]>);
 
@@ -34,32 +39,28 @@ impl Geob {
     pub fn new_point(srid: SRID, x: f64, y: f64) -> Result<Geob, <Vec<u8> as BinaryWriter>::Error> {
         let endian = Endian::native();
         let mut output = Vec::new();
-        let bo = match endian {
-            Endian::Big => 0u8,
-            Endian::Lt => 1u8,
-        };
 
-        output.write_u8(bo)?;
-
-        srid.write(&mut output, endian)?;
-
-        GeoType::Point.write(&mut output, endian)?;
+        Header {
+            endian,
+            ty: GeoType::Point,
+            dims: Dims::Xy,
+            srid: (srid != SRID::UNKNOWN).then_some(srid),
+        }
+        .write(&mut output, Flavor::Extended)?;
 
         x.write(&mut output, endian)?;
         y.write(&mut output, endian)?;
 
-        let geob = Geob::new(output);
-
-        Ok(geob)
+        Ok(Geob::new(output))
     }
 
     pub fn from_text(input: &str) -> udled::Result<Geob> {
         wkt::parse(input, Endian::native())
     }
 
+    /// Accepts EWKB, WKB and ISO WKB. The bytes are kept as they are
     pub fn from_bytes<T: Into<Vec<u8>> + AsRef<[u8]>>(bytes: T) -> Result<Geob, udled::Error> {
-        let mut input = Input::new(bytes.as_ref());
-        input.eat(GeobParser)?;
+        layout::validate(bytes.as_ref())?;
 
         let bytes: Vec<u8> = bytes.into();
 
@@ -79,25 +80,72 @@ impl Geob {
         Self(Arc::from(bytes))
     }
 
+    /// Accepts the same as [`Geob::from_bytes`], as hexadecimal
+    pub fn from_hex(hex: &str) -> Result<Geob, udled::Error> {
+        fn digit(ch: u8) -> Option<u8> {
+            (ch as char).to_digit(16).map(|m| m as u8)
+        }
+
+        let error = |idx: usize| udled::Error::new(idx, "Invalid hexadecimal");
+
+        let (pairs, rest) = hex.as_bytes().as_chunks::<2>();
+        if !rest.is_empty() {
+            return Err(error(hex.len()));
+        }
+
+        let bytes = pairs
+            .iter()
+            .enumerate()
+            .map(|(i, [a, b])| match (digit(*a), digit(*b)) {
+                (Some(a), Some(b)) => Ok(a << 4 | b),
+                _ => Err(error(i * 2)),
+            })
+            .collect::<Result<Vec<u8>, _>>()?;
+
+        Geob::from_bytes(bytes)
+    }
+
+    /// The EWKB bytes
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// EWKB as uppercase hexadecimal
+    pub fn to_hex(&self) -> String {
+        let mut output = String::with_capacity(self.0.len() * 2);
+        for byte in self.0.iter() {
+            let _ = write!(output, "{byte:02X}");
+        }
+        output
+    }
+
+    /// ISO WKB, which does not have a SRID
+    pub fn to_wkb(&self) -> Vec<u8> {
+        encode(&self.geometry(), SRID::UNKNOWN, self.endian(), Flavor::Iso)
+    }
+
+    /// [`SRID::UNKNOWN`] if there is none
     pub fn srid(&self) -> SRID {
-        read_u32(&self.0[1..], self.endian()).into()
+        self.as_ref().srid()
     }
 
     pub fn endian(&self) -> Endian {
-        get_endian(self.0[0]).unwrap()
+        self.as_ref().endian()
     }
 
+    /// Set the SRID, without changing the coordinates. [`SRID::UNKNOWN`] removes it.
     pub fn set_srid(&mut self, srid: SRID) {
-        let endian = self.endian();
-        write_u32(
-            &mut Arc::make_mut(&mut self.0)[ENDIAN_LEN..],
-            srid.into(),
-            endian,
-        );
+        // Also removes it from nested geometries, as they would no longer agree
+        let bytes = encode(&self.geometry(), srid, self.endian(), Flavor::Extended);
+        *self = Geob::new(bytes);
     }
 
     pub fn kind(&self) -> GeoType {
-        GeoType::from_u8(self.0[5]).unwrap()
+        self.as_ref().ty()
+    }
+
+    pub fn dims(&self) -> Dims {
+        self.as_ref().dims()
     }
 
     pub fn len(&self) -> usize {
@@ -134,10 +182,6 @@ impl Geob {
     #[allow(unused)]
     pub(crate) fn slice_mut(&mut self) -> &mut [u8] {
         Arc::make_mut(&mut self.0)
-    }
-
-    pub(crate) fn slice(&self) -> &[u8] {
-        &self.0
     }
 
     pub(crate) fn new(bytes: Vec<u8>) -> Geob {

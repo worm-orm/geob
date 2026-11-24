@@ -1,9 +1,9 @@
 use alloc::fmt;
-use udled::bytes::{Endian, FromBytes, FromBytesExt};
 
 use crate::types::{
     CoordRef,
     coords::{CoordSeqIter, CoordSeqRef},
+    header::Dims,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -19,6 +19,10 @@ impl<'a> fmt::Debug for LineStringRef<'a> {
 }
 
 impl<'a> LineStringRef<'a> {
+    pub fn dims(&self) -> Dims {
+        self.0.dims()
+    }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }
@@ -29,15 +33,5 @@ impl<'a> LineStringRef<'a> {
 
     pub fn iter(&self) -> CoordSeqIter<'a> {
         self.0.iter()
-    }
-}
-
-impl<'input> FromBytes<'input, &'input [u8]> for LineStringRef<'input> {
-    fn parse(
-        reader: &mut udled::Reader<'_, 'input, &'input [u8]>,
-        byteorder: Endian,
-    ) -> udled::Result<Self> {
-        let bytes = reader.parse(CoordSeqRef::byteorder(byteorder))?;
-        Ok(Self(bytes.value))
     }
 }

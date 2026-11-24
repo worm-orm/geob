@@ -3,19 +3,20 @@
 //! All functions return the encoded length in bytes, or `None` if `bytes` is
 //! too short or otherwise malformed. Trailing bytes are ignored.
 
-use udled::{Reader, bytes::Endian};
+use udled::bytes::Endian;
 
-use crate::{GeoType, util::read_u32};
+use crate::{
+    GeoType, SRID,
+    types::header::{Dims, Header},
+    util::read_u32,
+};
 
 /// Max nesting of collections. Bounds recursion on untrusted input.
 pub(crate) const MAX_DEPTH: usize = 64;
 
-const LEN: usize = size_of::<u32>();
-const COORD: usize = 2 * size_of::<f64>();
+pub(crate) const LEN: usize = size_of::<u32>();
 
-pub(crate) type Measure = fn(&[u8], Endian) -> Option<usize>;
-
-fn count(bytes: &[u8], endian: Endian) -> Option<usize> {
+pub(crate) fn count(bytes: &[u8], endian: Endian) -> Option<usize> {
     bytes.get(..LEN).map(|m| read_u32(m, endian) as usize)
 }
 
@@ -31,75 +32,70 @@ fn check(bytes: &[u8], size: usize) -> Option<usize> {
     (bytes.len() >= size).then_some(size)
 }
 
-pub(crate) fn coord(bytes: &[u8], _endian: Endian) -> Option<usize> {
-    check(bytes, COORD)
-}
-
-pub(crate) fn coord_seq(bytes: &[u8], endian: Endian) -> Option<usize> {
-    let size = count(bytes, endian)?.checked_mul(COORD)?.checked_add(LEN)?;
+pub(crate) fn coord_seq(bytes: &[u8], endian: Endian, dims: Dims) -> Option<usize> {
+    let size = count(bytes, endian)?
+        .checked_mul(dims.size())?
+        .checked_add(LEN)?;
     check(bytes, size)
 }
 
-pub(crate) fn multi_coord_seq(bytes: &[u8], endian: Endian) -> Option<usize> {
-    sequence(bytes, endian, |b| coord_seq(b, endian))
+fn multi_coord_seq(bytes: &[u8], endian: Endian, dims: Dims) -> Option<usize> {
+    sequence(bytes, endian, |b| coord_seq(b, endian, dims))
 }
 
-pub(crate) fn multi_polygon(bytes: &[u8], endian: Endian) -> Option<usize> {
-    sequence(bytes, endian, |b| multi_coord_seq(b, endian))
+/// A complete geometry, including the header
+pub(crate) fn geometry(bytes: &[u8]) -> Option<usize> {
+    let header = Header::parse(bytes)?;
+    let srid = header.srid.unwrap_or(SRID::UNKNOWN);
+    body(bytes, &header, Some(srid), 0)
 }
 
-pub(crate) fn collection(bytes: &[u8], endian: Endian) -> Option<usize> {
-    collection_inner(bytes, endian, 1)
+/// A geometry inside another. The SRID is expected to be checked already
+pub(crate) fn nested(bytes: &[u8]) -> Option<usize> {
+    body(bytes, &Header::parse(bytes)?, None, 0)
 }
 
-/// A geometry, including the leading type byte
-pub(crate) fn geometry(bytes: &[u8], endian: Endian) -> Option<usize> {
-    geometry_inner(bytes, endian, 0)
-}
+fn body(bytes: &[u8], header: &Header, srid: Option<SRID>, depth: usize) -> Option<usize> {
+    let &Header {
+        endian, ty, dims, ..
+    } = header;
+    let payload = &bytes[header.len()..];
 
-fn collection_inner(bytes: &[u8], endian: Endian, depth: usize) -> Option<usize> {
-    if depth > MAX_DEPTH {
-        return None;
-    }
-    sequence(bytes, endian, |b| geometry_inner(b, endian, depth))
-}
+    let list = |item: Option<GeoType>| {
+        if depth >= MAX_DEPTH {
+            return None;
+        }
+        sequence(payload, endian, |b| {
+            let header = Header::parse(b)?;
+            let same_srid = match (header.srid, srid) {
+                (Some(a), Some(b)) => a == SRID::UNKNOWN || a == b,
+                _ => true,
+            };
+            if header.dims != dims || !same_srid || item.is_some_and(|ty| ty != header.ty) {
+                return None;
+            }
+            body(b, &header, srid, depth + 1)
+        })
+    };
 
-fn geometry_inner(bytes: &[u8], endian: Endian, depth: usize) -> Option<usize> {
-    let (ty, bytes) = bytes.split_first()?;
-    let size = match GeoType::from_u8(*ty)? {
-        GeoType::Point => coord(bytes, endian),
-        GeoType::LineString | GeoType::MultiPoint => coord_seq(bytes, endian),
-        GeoType::Polygon | GeoType::MultiLineString => multi_coord_seq(bytes, endian),
-        GeoType::MultiPolygon => multi_polygon(bytes, endian),
-        GeoType::Collection => collection_inner(bytes, endian, depth + 1),
+    let size = match ty {
+        GeoType::Point => check(payload, dims.size()),
+        GeoType::LineString => coord_seq(payload, endian, dims),
+        GeoType::Polygon => multi_coord_seq(payload, endian, dims),
+        GeoType::MultiPoint => list(Some(GeoType::Point)),
+        GeoType::MultiLineString => list(Some(GeoType::LineString)),
+        GeoType::MultiPolygon => list(Some(GeoType::Polygon)),
+        GeoType::Collection => list(None),
     }?;
-    Some(1 + size)
+
+    Some(header.len() + size)
 }
 
-/// Get the bytes of the `idx`'th item in a length-prefixed sequence
-pub(crate) fn nth(bytes: &[u8], endian: Endian, idx: usize, item: Measure) -> Option<&[u8]> {
-    if idx >= count(bytes, endian)? {
-        return None;
+/// Like [`geometry`], but does not allow trailing bytes
+pub(crate) fn validate(bytes: &[u8]) -> udled::Result<()> {
+    match geometry(bytes) {
+        Some(size) if size == bytes.len() => Ok(()),
+        Some(size) => Err(udled::Error::new(size, "Trailing bytes after geometry")),
+        None => Err(udled::Error::new(0, "Invalid EWKB geometry")),
     }
-    let mut rest = &bytes[LEN..];
-    for _ in 0..idx {
-        rest = &rest[item(rest, endian)?..];
-    }
-    let size = item(rest, endian)?;
-    Some(&rest[..size])
-}
-
-/// Consume a measured item from the reader
-pub(crate) fn take<'a>(
-    reader: &mut Reader<'_, 'a, &'a [u8]>,
-    endian: Endian,
-    item: Measure,
-) -> udled::Result<&'a [u8]> {
-    let buffer: &'a [u8] = reader.buffer();
-    let rest = &buffer[reader.position()..];
-    let size = item(rest, endian).ok_or_else(|| reader.error("Invalid geometry"))?;
-    for _ in 0..size {
-        reader.read()?;
-    }
-    Ok(&rest[..size])
 }

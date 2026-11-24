@@ -2,19 +2,18 @@ use alloc::vec::Vec;
 use udled::{AsBytes, AsChar, Buffer, EOF, Input, Tokenizer, bytes::Endian};
 
 use crate::{
-    Geob,
-    wkt::{common::ws_opt, geometry::parse_geometry},
-    writer::ToBytes,
+    Geob, SRID,
+    wkt::{common::ws_opt, geometry::parse_geometry, output::Output},
 };
 
 mod common;
 mod display;
 mod geometry;
-mod point;
-mod polygon;
+mod output;
 
 pub use self::display::display_geometry;
 
+/// Parse WKT or EWKT
 pub fn parse(input: &str, endian: Endian) -> udled::Result<Geob> {
     Input::new(input.as_bytes())
         .parse(Parser(endian))
@@ -35,34 +34,25 @@ where
         &self,
         reader: &mut udled::Reader<'_, 'input, B>,
     ) -> Result<Self::Token, udled::Error> {
-        let mut output = Vec::<u8>::default();
-
-        let endian = self.0;
-
-        match endian {
-            Endian::Big => {
-                output.push(0);
-            }
-            Endian::Lt => {
-                output.push(1);
-            }
-        }
-
-        reader.eat(("SRID", "="))?;
-        let srid = common::srid(reader)?;
-        reader.eat(";")?;
         ws_opt(reader)?;
 
-        srid.write(&mut output, endian)
-            .map_err(|err| reader.error(err))?;
+        let mut srid = SRID::UNKNOWN;
+        if reader.is("SRID") {
+            reader.eat(("SRID", "="))?;
+            srid = common::srid(reader)?.into();
+            reader.eat(";")?;
+            ws_opt(reader)?;
+        }
 
-        parse_geometry(reader, &mut output, endian)?;
+        let mut output = Output::new(self.0, srid);
+
+        parse_geometry(reader, &mut output, 0)?;
 
         ws_opt(reader)?;
         if !reader.is(EOF) {
             return Err(reader.error("Expected end of input"));
         }
 
-        Ok(output)
+        Ok(output.finish())
     }
 }

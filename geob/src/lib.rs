@@ -1,10 +1,14 @@
 #![no_std]
 
 extern crate alloc;
+// Used by the macros of postgres-types
+#[cfg(feature = "postgres")]
+extern crate std;
 
-// mod binary;
 mod geob;
 mod methods;
+#[cfg(feature = "postgres")]
+mod postgres;
 mod rect;
 #[cfg(feature = "sqlite")]
 mod sqlite;
@@ -26,9 +30,8 @@ mod projection;
 pub use self::projection::ProjectError;
 
 pub use self::{
-    // binary::GeoType,
     geob::Geob,
     rect::Rect,
     srid::{EPSG, SRID},
-    types::{GeoType, GeobRef},
+    types::{Dims, GeoType, GeobRef},
 };

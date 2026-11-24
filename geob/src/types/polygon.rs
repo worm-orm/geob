@@ -1,6 +1,8 @@
-use crate::types::coords::{CoordSeqRef, MultiCoordSeq, MultiCoordSeqRef};
+use crate::types::{
+    coords::{CoordSeqRef, MultiCoordSeq, MultiCoordSeqRef},
+    header::Dims,
+};
 use alloc::fmt;
-use udled::bytes::{FromBytes, FromBytesExt};
 
 #[derive(Clone, PartialEq, PartialOrd, Debug)]
 pub struct Polygon(MultiCoordSeq);
@@ -30,6 +32,10 @@ impl From<PolygonRef<'_>> for Polygon {
 pub struct PolygonRef<'a>(pub(crate) MultiCoordSeqRef<'a>);
 
 impl<'a> PolygonRef<'a> {
+    pub fn dims(&self) -> Dims {
+        self.0.dims()
+    }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }
@@ -56,16 +62,5 @@ impl<'a> fmt::Debug for PolygonRef<'a> {
         f.debug_struct("PolygonRef")
             .field("rings", &self.0)
             .finish()
-    }
-}
-
-impl<'input> FromBytes<'input, &'input [u8]> for PolygonRef<'input> {
-    fn parse(
-        reader: &mut udled::Reader<'_, 'input, &'input [u8]>,
-        byteorder: udled::bytes::Endian,
-    ) -> udled::Result<Self> {
-        let bytes = reader.parse(MultiCoordSeqRef::byteorder(byteorder))?;
-
-        Ok(Self(bytes.value))
     }
 }

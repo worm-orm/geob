@@ -4,14 +4,12 @@ use alloc::{
 };
 use core::fmt;
 use proj::Proj;
-use udled::{
-    Input,
-    bytes::{Endian, FromBytesExt},
-};
+use udled::bytes::Endian;
 
 use crate::{
     GeoType, Geob,
-    util::{read_f64, read_u32, write_f64, write_u32},
+    types::{Dims, header::Header},
+    util::{read_f64, read_u32, write_f64},
 };
 
 impl Geob {
@@ -85,108 +83,65 @@ impl proj::Coord<f64> for ProjCoord {
 }
 
 fn project(proj: &Proj, geo: &mut Geob, to: u32) -> Result<(), proj::ProjError> {
-    let endian = geo.endian();
-    let output = geo.slice_mut();
-
-    write_u32(&mut output[1..], to, endian);
-
-    project_inner(proj, &mut output[5..], endian)?;
+    project_geometry(proj, geo.slice_mut())?;
+    geo.set_srid(to.into());
 
     Ok(())
 }
 
-fn project_inner(proj: &Proj, out: &mut [u8], endian: Endian) -> Result<usize, proj::ProjError> {
-    let ty = Input::new(&*out).parse(GeoType::byteorder(endian)).unwrap();
+fn project_geometry(proj: &Proj, buf: &mut [u8]) -> Result<usize, proj::ProjError> {
+    let header = Header::parse(buf).unwrap();
+    let Header {
+        endian, ty, dims, ..
+    } = header;
+    let buf = &mut buf[header.len()..];
 
-    let len = match ty.value {
-        GeoType::Point => project_coords(proj, &mut out[1..], endian)?,
-        GeoType::LineString => project_line_string(proj, &mut out[1..], endian)?,
-        GeoType::Polygon => project_polygon(proj, &mut out[1..], endian)?,
-        GeoType::MultiPoint => project_line_string(proj, &mut out[1..], endian)?,
-        GeoType::MultiLineString => project_polygon(proj, &mut out[1..], endian)?,
-        GeoType::MultiPolygon => project_multipolygon(proj, &mut out[1..], endian)?,
-        GeoType::Collection => project_collection(proj, &mut out[1..], endian)?,
+    let len = match ty {
+        GeoType::Point => project_coord(proj, buf, endian, dims)?,
+        GeoType::LineString => project_list(buf, endian, |m| project_coord(proj, m, endian, dims))?,
+        GeoType::Polygon => project_list(buf, endian, |m| {
+            project_list(m, endian, |m| project_coord(proj, m, endian, dims))
+        })?,
+        GeoType::MultiPoint
+        | GeoType::MultiLineString
+        | GeoType::MultiPolygon
+        | GeoType::Collection => project_list(buf, endian, |m| project_geometry(proj, m))?,
     };
 
-    Ok(1 + len)
+    Ok(header.len() + len)
 }
 
-fn project_coords(proj: &Proj, buf: &mut [u8], endian: Endian) -> Result<usize, proj::ProjError> {
-    let x = read_f64(&*buf, endian);
+fn project_list(
+    buf: &mut [u8],
+    endian: Endian,
+    item: impl Fn(&mut [u8]) -> Result<usize, proj::ProjError>,
+) -> Result<usize, proj::ProjError> {
+    let mut size = 4;
+
+    for _ in 0..read_u32(buf, endian) {
+        size += item(&mut buf[size..])?;
+    }
+
+    Ok(size)
+}
+
+/// Z and M are left as they are
+fn project_coord(
+    proj: &Proj,
+    buf: &mut [u8],
+    endian: Endian,
+    dims: Dims,
+) -> Result<usize, proj::ProjError> {
+    let x = read_f64(buf, endian);
     let y = read_f64(&buf[8..], endian);
 
     // Empty point
-    if x.is_nan() && y.is_nan() {
-        return Ok(16);
+    if !(x.is_nan() && y.is_nan()) {
+        let coords = proj.convert(ProjCoord(x, y))?;
+
+        write_f64(buf, coords.0, endian);
+        write_f64(&mut buf[8..], coords.1, endian);
     }
 
-    let coords = proj.convert(ProjCoord(x, y))?;
-
-    write_f64(buf, coords.0, endian);
-    write_f64(&mut buf[8..], coords.1, endian);
-
-    Ok(16)
-}
-
-fn project_line_string(
-    proj: &Proj,
-    buf: &mut [u8],
-    endian: Endian,
-) -> Result<usize, proj::ProjError> {
-    let num = read_u32(buf, endian) as usize;
-    let offset = 4;
-
-    for i in 0..num {
-        let offset = offset + (i * 16);
-        project_coords(proj, &mut buf[offset..(offset + 16)], endian)?;
-    }
-
-    Ok(offset + num * 16)
-}
-
-fn project_polygon(proj: &Proj, buf: &mut [u8], endian: Endian) -> Result<usize, proj::ProjError> {
-    let num = read_u32(buf, endian) as usize;
-    let offset = 4;
-
-    let mut size = offset;
-
-    for _ in 0..num {
-        size += project_line_string(proj, &mut buf[size..], endian)?;
-    }
-
-    Ok(size)
-}
-
-fn project_multipolygon(
-    proj: &Proj,
-    buf: &mut [u8],
-    endian: Endian,
-) -> Result<usize, proj::ProjError> {
-    let num = read_u32(buf, endian) as usize;
-    let offset = 4;
-
-    let mut size = offset;
-
-    for _ in 0..num {
-        size += project_polygon(proj, &mut buf[size..], endian)?;
-    }
-
-    Ok(size)
-}
-
-fn project_collection(
-    proj: &Proj,
-    buf: &mut [u8],
-    endian: Endian,
-) -> Result<usize, proj::ProjError> {
-    let num = read_u32(buf, endian) as usize;
-    let offset = 4;
-
-    let mut size = offset;
-
-    for _ in 0..num {
-        size += project_inner(proj, &mut buf[size..], endian)?;
-    }
-
-    Ok(size)
+    Ok(dims.size())
 }

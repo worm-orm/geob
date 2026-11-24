@@ -37,6 +37,16 @@ fn get_pair(ctx: &Context<'_>) -> Result<Option<(Geob, Geob)>> {
     Ok(Some((a, b)))
 }
 
+/// Unlike getting a `Geob`, this does not accept text
+fn get_wkb(ctx: &Context<'_>) -> Result<Option<Geob>> {
+    let Some(bytes) = ctx.get::<Option<Vec<u8>>>(0)? else {
+        return Ok(None);
+    };
+    Geob::from_bytes(bytes)
+        .map(Some)
+        .map_err(|err| Error::UserFunctionError(err.into()))
+}
+
 pub fn register_functions(conn: &Connection) -> Result<bool> {
     conn.create_scalar_function(
         "ST_FromText",
@@ -59,6 +69,60 @@ pub fn register_functions(conn: &Connection) -> Result<bool> {
         };
         Ok(Some(geo.to_string()))
     })?;
+
+    conn.create_scalar_function("ST_AsEWKB", 1, FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        let Some(geo) = ctx.get::<Option<Geob>>(0)? else {
+            return Ok(None);
+        };
+        Ok(Some(geo.as_bytes().to_vec()))
+    })?;
+
+    conn.create_scalar_function(
+        "ST_AsBinary",
+        1,
+        FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let Some(geo) = ctx.get::<Option<Geob>>(0)? else {
+                return Ok(None);
+            };
+            Ok(Some(geo.to_wkb()))
+        },
+    )?;
+
+    conn.create_scalar_function(
+        "ST_AsHexEWKB",
+        1,
+        FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let Some(geo) = ctx.get::<Option<Geob>>(0)? else {
+                return Ok(None);
+            };
+            Ok(Some(geo.to_hex()))
+        },
+    )?;
+
+    conn.create_scalar_function(
+        "ST_GeomFromEWKB",
+        1,
+        FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| get_wkb(ctx),
+    )?;
+
+    conn.create_scalar_function(
+        "ST_GeomFromWKB",
+        2,
+        FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let Some(mut geo) = get_wkb(ctx)? else {
+                return Ok(None);
+            };
+            let Some(srid) = ctx.get::<Option<u32>>(1)? else {
+                return Ok(None);
+            };
+            geo.set_srid(srid.into());
+            Ok(Some(geo))
+        },
+    )?;
 
     conn.create_scalar_function(
         "ST_GetSRID",

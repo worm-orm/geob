@@ -1,11 +1,9 @@
-use alloc::{boxed::Box, string::String};
-use byteorder::{BigEndian, LittleEndian};
+use alloc::string::String;
 use udled::{
-    AsBytes, AsChar, Buffer, IntoTokenizer, Reader, TokenizerExt, bytes::Endian,
-    tokenizers::AsciiWhiteSpace,
+    AsBytes, AsChar, Buffer, IntoTokenizer, Reader, TokenizerExt, tokenizers::AsciiWhiteSpace,
 };
 
-use crate::writer::{BinaryWriter, ToBytes};
+use crate::wkt::output::Output;
 
 pub fn ws<'input, B>(reader: &mut Reader<'_, 'input, B>) -> udled::Result<()>
 where
@@ -65,25 +63,21 @@ where
 }
 
 /// Parse `EMPTY` or a parenthesized, comma separated list, prefixing the output with its length
-pub fn parse_list<'input, B, W, F>(
+pub fn parse_list<'input, B, F>(
     input: &mut Reader<'_, 'input, B>,
-    out: &mut W,
-    endian: Endian,
+    out: &mut Output,
     mut item: F,
 ) -> udled::Result<()>
 where
-    W: BinaryWriter,
-    W::Error: Into<Box<dyn core::error::Error + Send + Sync>>,
     B: Buffer<'input>,
     B::Item: AsChar,
     B::Source: AsBytes<'input>,
-    F: FnMut(&mut Reader<'_, 'input, B>, &mut W) -> udled::Result<()>,
+    F: FnMut(&mut Reader<'_, 'input, B>, &mut Output) -> udled::Result<()>,
 {
     ws_opt(input)?;
 
-    let pos = out.position();
+    let pos = out.begin_list();
     let mut count = 0u32;
-    count.write(out, endian).map_err(|err| input.error(err))?;
 
     if input.is("EMPTY") {
         return input.eat("EMPTY");
@@ -103,9 +97,7 @@ where
     }
     input.eat(')')?;
 
-    match endian {
-        Endian::Big => out.write_u32_at::<BigEndian>(pos, count),
-        Endian::Lt => out.write_u32_at::<LittleEndian>(pos, count),
-    }
-    .map_err(|err| input.error(err))
+    out.end_list(pos, count);
+
+    Ok(())
 }

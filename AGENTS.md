@@ -4,8 +4,7 @@ Guidance for coding agents working in this repository.
 
 ## Overview
 
-`geob` is a compact binary geometry format, similar to EWKB, with an EWKT-like
-text form and SQLite integration. Rust, edition 2024.
+`geob` is a library for geometries stored as EWKB, with EWKT as text form, and SQLite integration. Rust, edition 2024.
 
 | Crate | Purpose |
 | --- | --- |
@@ -33,28 +32,40 @@ cargo run -p geob --features proj,rstar --example geob
 - `sqlite-geob` cannot currently be built in place, because it is inside the
   workspace directory without being a member.
 - Format tests are in `geob/tests/format.rs`; some need features, so run
-  `cargo test -p geob --features proj,rstar,sqlite,serde` as well. SQL
+  `cargo test -p geob --features proj,rstar,sqlite,serde,postgres` as well. SQL
   functions and the index are tested in `rusqlite-geob/tests`.
+- `geob/tests/geos.rs` compares with vectors from GEOS. Regenerate them with
+  `geob/tests/vectors/generate.py`, which needs Shapely.
+- The `postgres` feature converts PostGIS `geometry` and `geography`, and `bytea`.
+  `tests/postgres.rs` has an ignored test against a live database.
 - The tree is not fully rustfmt-clean and has existing warnings. Format only
   what you touch.
 
 ## Binary format
 
+EWKB, as used by PostGIS for exchange:
+
 ```
-byte 0      endian: 0 = big, 1 = little
-bytes 1..5  SRID, u32
-byte 5      geometry type, u8 (1 to 7)
-bytes 6..   payload
+u8   endian: 0 = big, 1 = little
+u32  type | 0x80000000 (Z) | 0x40000000 (M) | 0x20000000 (SRID)
+u32  SRID, only if flagged
+...  payload
 ```
 
 - Types: 1 Point, 2 LineString, 3 Polygon, 4 MultiPoint, 5 MultiLineString,
   6 MultiPolygon, 7 Collection. These match the `GeoType` discriminants.
-- Unlike EWKB, the type is one byte and the SRID is always present.
-- The layout is persisted in databases. Treat any change to it as breaking.
-- Values may use either endianness: read it from the header, never assume native.
-- An empty point is encoded as NaN coordinates, and displayed as `POINT EMPTY`.
-- Collections may nest 64 levels deep (`types/layout.rs`).
-- Text form: `SRID=4326;POINT(13.2 34.2)`. The `SRID=` prefix is mandatory.
+- Elements of Multi* and collections have their own header; polygon rings do not.
+- Plain WKB and ISO WKB are also accepted, and bytes are kept as received. Use
+  `types/header.rs` instead of fixed offsets, and never assume endianness:
+  nested geometries can differ from the outer.
+- Written values are native endian, without SRID if 0 or nested (`types/encode.rs`).
+- `types/layout.rs` decides what is valid: matching nested types, dimensions and
+  SRID, no trailing bytes, at most 64 nested collections.
+- An empty point has NaN in all ordinates.
+- Z and M are preserved, but spatial functions, bounding boxes, projection and
+  the index only use X and Y. Computed geometries are XY.
+- Text form is EWKT: `SRID=4326;POINT(1 2 3)`, with optional `SRID=`.
+- The format before 0.2 is not supported.
 
 ## Code layout
 
@@ -64,9 +75,8 @@ bytes 6..   payload
 - `types/`: `GeobRef` and the borrowed `*Ref` views that parse on access.
 - `wkt/`: text parsing and display.
 - `writer.rs`: `BinaryWriter` and `ToBytes`, used for encoding.
-- `geotypes.rs` (`geo-traits`), `rstar.rs`, `sqlite.rs`, `projection.rs`
+- `geotypes.rs` (`geo-traits`), `rstar.rs`, `sqlite.rs`, `postgres.rs`, `projection.rs`
   (`proj`): feature-gated integrations.
-- `binary/`: legacy and not compiled (commented out in `lib.rs`). Use `types/`.
 
 `rusqlite-geob/src`:
 
@@ -81,8 +91,7 @@ bytes 6..   payload
 ## Conventions
 
 - Keep `geob` `no_std`: use `core` and `alloc`, not `std`.
-- Parsers implement `udled`'s `Tokenizer` or `FromBytes`. When a type implements
-  both `parse` and `eat`, keep them consistent.
+- Text parsers use `udled`. Binary parsing does not.
 - `Geob::from_bytes` validates. `from_bytes_unchecked` is for bytes already known
   to be valid, since accessors `unwrap` on malformed data.
 - Declare dependencies shared between crates in the root `Cargo.toml`.

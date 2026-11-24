@@ -1,5 +1,3 @@
-use crate::Geob;
-
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub struct Rect {
     coords: [f64; 4],

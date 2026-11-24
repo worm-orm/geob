@@ -311,3 +311,23 @@ fn quoted_names_and_reopen() {
     drop(db);
     std::fs::remove_file(&path).unwrap();
 }
+
+#[test]
+fn keeps_z() {
+    for ty in ["point", "geometry"] {
+        let db = create(ty);
+        add(&db, "POINT(1 2 3)");
+        let s: String = db
+            .query_row("SELECT ST_ToText(geometry) FROM i", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(s, "SRID=4326;POINT(1 2 3)");
+        assert_eq!(
+            try_ids(&db, "WHERE geometry = ?", [g("POINT(1 2 3)")]).unwrap(),
+            [1]
+        );
+        assert_eq!(
+            try_ids(&db, "WHERE geometry = ?", [g("POINT(1 2 4)")]).unwrap(),
+            []
+        );
+    }
+}
