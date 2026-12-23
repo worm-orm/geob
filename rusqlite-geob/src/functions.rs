@@ -1,8 +1,17 @@
+//! SQL scalar functions.
+//!
+//! `ST_Distance`, `ST_Area` and `ST_Perimeter` measure by the SRID (see
+//! [`geob::SRID::is_geographic`]). A geographic SRID is measured in meters:
+//! distance on a sphere (Haversine, between points only), area and perimeter
+//! on the spheroid (`ST_Area(g, false)` uses a sphere). Any other SRID,
+//! including 0, is planar, in its own units, and `ST_Distance` takes any pair
+//! of geometries. Everything else works on coordinates alone.
+
 use core::fmt::{self, Write as _};
 
 use geo::{
-    BoundingRect, Centroid, ChamberlainDuquetteArea, Contains, Distance, GeodesicArea, Haversine,
-    Intersects, Within,
+    Area, BoundingRect, Centroid, ChamberlainDuquetteArea, Contains, Distance, Euclidean,
+    GeodesicArea, Geometry, Haversine, Intersects, Length, Within,
 };
 use geo_traits::to_geo::{ToGeoGeometry, ToGeoPoint};
 use geob::{Geob, types::GeometryRef};
@@ -22,6 +31,43 @@ fn user_error(msg: &str) -> Error {
 /// Empty points have NaN coordinates
 fn is_finite(coord: geo::Coord) -> bool {
     coord.x.is_finite() && coord.y.is_finite()
+}
+
+/// How a geometry is measured, by its SRID
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Metric {
+    /// Longitude and latitude: meters on the earth
+    Geographic,
+    /// In the SRID's own units
+    Planar,
+}
+
+fn measure(geo: &Geob) -> Metric {
+    if geo.srid().is_geographic() {
+        Metric::Geographic
+    } else {
+        Metric::Planar
+    }
+}
+
+/// The Euclidean length of every ring. Zero for anything without an area, as in PostGIS.
+fn planar_perimeter(geometry: &Geometry) -> f64 {
+    let polygon = |polygon: &geo::Polygon| {
+        Euclidean.length(polygon.exterior())
+            + polygon
+                .interiors()
+                .iter()
+                .map(|ring| Euclidean.length(ring))
+                .sum::<f64>()
+    };
+    match geometry {
+        Geometry::Polygon(p) => polygon(p),
+        Geometry::MultiPolygon(m) => m.iter().map(polygon).sum(),
+        Geometry::Rect(r) => polygon(&r.to_polygon()),
+        Geometry::Triangle(t) => polygon(&t.to_polygon()),
+        Geometry::GeometryCollection(c) => c.iter().map(planar_perimeter).sum(),
+        _ => 0.0,
+    }
 }
 
 /// Get two geometries with the same SRID, or `None` if any of them are NULL
@@ -180,11 +226,19 @@ pub fn register_functions(conn: &Connection) -> Result<bool> {
                 return Ok(None);
             };
 
+            if measure(&a) == Metric::Planar {
+                let a = a.geometry().to_geometry();
+                let b = b.geometry().to_geometry();
+                return Ok(Some(Euclidean.distance(&a, &b)));
+            }
+
             match (a.geometry(), b.geometry()) {
                 (GeometryRef::Point(a), GeometryRef::Point(b)) => {
                     Ok(Some(Haversine.distance(a.to_point(), b.to_point())))
                 }
-                _ => Err(user_error("ST_Distance only supports POINT geometries")),
+                _ => Err(user_error(
+                    "ST_Distance in a geographic SRID only supports POINT geometries",
+                )),
             }
         },
     )?;
@@ -274,9 +328,12 @@ pub fn register_functions(conn: &Connection) -> Result<bool> {
         let Some(geo) = ctx.get::<Option<Geob>>(0)? else {
             return Ok(None);
         };
-        Ok(Some(
-            geo.geometry().to_geometry().geodesic_area_signed().abs(),
-        ))
+        let metric = measure(&geo);
+        let geo = geo.geometry().to_geometry();
+        Ok(Some(match metric {
+            Metric::Geographic => geo.geodesic_area_signed().abs(),
+            Metric::Planar => geo.unsigned_area(),
+        }))
     })?;
 
     conn.create_scalar_function("ST_Area", 2, FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
@@ -287,7 +344,12 @@ pub fn register_functions(conn: &Connection) -> Result<bool> {
             return Ok(None);
         };
 
+        let metric = measure(&geo);
         let geo = geo.geometry().to_geometry();
+
+        if metric == Metric::Planar {
+            return Ok(Some(geo.unsigned_area()));
+        }
 
         let area = if accurate {
             geo.geodesic_area_signed()
@@ -307,7 +369,12 @@ pub fn register_functions(conn: &Connection) -> Result<bool> {
             let Some(geo) = ctx.get::<Option<Geob>>(0)? else {
                 return Ok(None);
             };
-            Ok(Some(geo.geometry().to_geometry().geodesic_perimeter()))
+            let metric = measure(&geo);
+            let geo = geo.geometry().to_geometry();
+            Ok(Some(match metric {
+                Metric::Geographic => geo.geodesic_perimeter(),
+                Metric::Planar => planar_perimeter(&geo),
+            }))
         },
     )?;
 

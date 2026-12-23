@@ -1,3 +1,9 @@
+//! The `SpartialIndex` virtual table.
+//!
+//! On a point index, the `distance` column follows the index's `srid`, like
+//! `ST_Distance`: meters on a sphere for a geographic SRID, otherwise
+//! Euclidean in the SRID's units.
+
 use std::num::ParseIntError;
 
 use core::fmt::Write as _;

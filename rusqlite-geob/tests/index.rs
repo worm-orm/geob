@@ -155,6 +155,78 @@ fn distance_matches_st_distance() {
     }
 }
 
+fn planar(points: &[(f64, f64)]) -> Connection {
+    let db = open();
+    db.execute_batch(
+        "CREATE TABLE t(g BLOB); CREATE VIRTUAL TABLE i USING SpartialIndex(table='t', column='g', srid=3857, type='point')",
+    )
+    .unwrap();
+    for (x, y) in points {
+        db.execute(
+            "INSERT INTO t VALUES (?)",
+            [Geob::from_text(&format!("SRID=3857;POINT({x} {y})")).unwrap()],
+        )
+        .unwrap();
+    }
+    db
+}
+
+/// The index's ids and distances, and those `ST_Distance` gives
+fn planar_distances(db: &Connection, from: &str, d: f64) -> [Vec<(i64, f64)>; 2] {
+    let from = Geob::from_text(&format!("SRID=3857;{from}")).unwrap();
+    let query = |sql: &str| {
+        db.prepare(sql)
+            .unwrap()
+            .query_map((&from, d), |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+    };
+    [
+        query("SELECT id, distance FROM i WHERE geometry = ? AND distance < ? ORDER BY id"),
+        query(
+            "SELECT * FROM (SELECT rowid, ST_Distance(g, ?1) AS d FROM t) WHERE d < ?2 ORDER BY 1",
+        ),
+    ]
+}
+
+#[test]
+fn planar_distance() {
+    let db = planar(&(0..10).map(|x| (x as f64, 0.)).collect::<Vec<_>>());
+    let [index, st] = planar_distances(&db, "POINT(0 0)", 2.5);
+    assert_eq!(index, [(1, 0.), (2, 1.), (3, 2.)]);
+    assert_eq!(index, st);
+    let [index, st] = planar_distances(&db, "POINT(4.5 2)", 2.5);
+    assert_eq!(index.iter().map(|m| m.0).collect::<Vec<_>>(), [5, 6]);
+    assert_eq!(index, st);
+}
+
+#[test]
+fn planar_distance_outside_lon_lat() {
+    let mut points = Vec::new();
+    for x in -5..=5 {
+        for y in -5..=5 {
+            points.push((500_000. + x as f64 * 1000., 6_000_000. + y as f64 * 1000.));
+        }
+    }
+    let db = planar(&points);
+    for d in [0.5, 1000., 1500., 2500., 1e7, f64::INFINITY] {
+        let [index, st] = planar_distances(&db, "POINT(500000 6000000)", d);
+        assert_eq!(index, st, "{d}");
+    }
+    let [index, _] = planar_distances(&db, "POINT(500000 6000000)", 1500.);
+    // The centre, its four neighbours and its four diagonal ones
+    assert_eq!(index.len(), 9);
+}
+
+/// Small projected coordinates used to be taken for longitude and latitude
+#[test]
+fn planar_distance_inside_lon_lat() {
+    let db = planar(&[(0., 0.), (0., 1.), (3., 4.)]);
+    let [index, _] = planar_distances(&db, "POINT(0 0)", 5.5);
+    assert_eq!(index, [(1, 0.), (2, 1.), (3, 5.)]);
+}
+
 #[test]
 fn match_and_id() {
     let db = points();

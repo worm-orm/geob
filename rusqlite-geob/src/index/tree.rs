@@ -1,4 +1,4 @@
-use geo::{Distance, Haversine};
+use geo::{Distance, Euclidean, Haversine};
 use geob::{Geob, SRID, rstar::RStarPoint, types::GeometryRef};
 use rstar::{AABB, RTreeObject, SelectionFunction};
 use rusqlite::Error;
@@ -124,9 +124,9 @@ fn point_entry(id: i64, geometry: Geob) -> rusqlite::Result<PointEntry> {
     })
 }
 
-/// A box containing everything within `distance` meters, or `None` if
-/// such a box would cross a pole or the antimeridian.
-fn distance_envelope(x: f64, y: f64, distance: f64) -> Option<AABB<RStarPoint>> {
+/// A box containing everything within `distance` meters of a longitude and
+/// latitude, or `None` if such a box would cross a pole or the antimeridian.
+fn geographic_envelope(x: f64, y: f64, distance: f64) -> Option<AABB<RStarPoint>> {
     // Margin for rounding
     let angle = distance / Haversine.radius() * 1.001 + 1e-9;
     let dy = angle.to_degrees();
@@ -143,9 +143,16 @@ fn distance_envelope(x: f64, y: f64, distance: f64) -> Option<AABB<RStarPoint>> 
     ))
 }
 
-fn is_lon_lat(envelope: &AABB<RStarPoint>) -> bool {
-    let (min, max) = (envelope.lower(), envelope.upper());
-    min.x() >= -180. && max.x() <= 180. && min.y() >= -90. && max.y() <= 90.
+/// A box containing everything within `distance` units on the plane, or
+/// `None` if it isn't finite.
+fn planar_envelope(x: f64, y: f64, distance: f64) -> Option<AABB<RStarPoint>> {
+    let rect = [x - distance, y - distance, x + distance, y + distance];
+    rect.iter().all(|m| m.is_finite()).then(|| {
+        AABB::from_corners(
+            RStarPoint::new(rect[0], rect[1]),
+            RStarPoint::new(rect[2], rect[3]),
+        )
+    })
 }
 
 impl RStarTree {
@@ -242,19 +249,26 @@ impl RStarTree {
                 }
                 let from = to_point(&from)?;
                 let origin = geo::Point::new(from.x(), from.y());
+                let geographic = srid.is_geographic();
 
                 let row = |m: &PointEntry| {
                     if !is_id(m.id) {
                         return None;
                     }
-                    let distance =
-                        Haversine.distance(geo::Point::new(m.point.x(), m.point.y()), origin);
+                    let point = geo::Point::new(m.point.x(), m.point.y());
+                    let distance = if geographic {
+                        Haversine.distance(point, origin)
+                    } else {
+                        Euclidean.distance(point, origin)
+                    };
                     (distance >= min && distance <= max).then(|| m.to_row(Some(distance)))
                 };
 
-                let envelope = is_lon_lat(&tree.root().envelope())
-                    .then(|| distance_envelope(from.x(), from.y(), max))
-                    .flatten();
+                let envelope = if geographic {
+                    geographic_envelope(from.x(), from.y(), max)
+                } else {
+                    planar_envelope(from.x(), from.y(), max)
+                };
 
                 match envelope {
                     Some(envelope) => tree.locate_in_envelope(envelope).filter_map(row).collect(),
@@ -297,5 +311,25 @@ impl<T: RTreeObject + WithId> SelectionFunction<T> for RemoveAtId {
 
     fn should_unpack_leaf(&self, leaf: &T) -> bool {
         leaf.id() == self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn planar_envelope_is_a_square() {
+        let envelope = planar_envelope(500_000., 6_000_000., 10.).unwrap();
+        assert_eq!(envelope.lower(), RStarPoint::new(499_990., 5_999_990.));
+        assert_eq!(envelope.upper(), RStarPoint::new(500_010., 6_000_010.));
+        assert!(planar_envelope(0., 0., f64::INFINITY).is_none());
+    }
+
+    #[test]
+    fn geographic_envelope_avoids_poles() {
+        assert!(geographic_envelope(0., 0., 1000.).is_some());
+        assert!(geographic_envelope(0., 89.99, 10_000.).is_none());
+        assert!(geographic_envelope(179.99, 0., 10_000.).is_none());
     }
 }

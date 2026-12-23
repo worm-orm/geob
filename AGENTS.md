@@ -67,6 +67,19 @@ u32  SRID, only if flagged
 - Text form is EWKT: `SRID=4326;POINT(1 2 3)`, with optional `SRID=`.
 - The format before 0.2 is not supported.
 
+## Measures
+
+`ST_Distance`, `ST_Area`, `ST_Perimeter` and the index's `distance` column
+follow the SRID, as PostGIS does, decided by `SRID::is_geographic`:
+
+- Geographic (4326, 4258, 4269, 4267, 4019, 4030): meters. Distance is
+  Haversine and needs two points; area and perimeter are on the spheroid.
+- Any other SRID, including 0: planar, in the SRID's own units. Distance takes
+  any geometries, and perimeter is 0 for anything without an area.
+
+A WKT value without `SRID=` is therefore planar. Before this, every measure
+was geodesic.
+
 ## Code layout
 
 `geob/src`:

@@ -83,6 +83,18 @@ impl SRID {
     pub const UNKNOWN: SRID = SRID(0);
     pub const WEB_MERCATOR: SRID = SRID(EPSG::WEB_MERCATOR.id);
     pub const WGS84: SRID = SRID(EPSG::WGS84.id);
+
+    /// Whether coordinates are geodetic longitude and latitude, in degrees.
+    ///
+    /// Distances, areas and perimeters in a geographic SRID are measured on
+    /// the earth, in meters. Any other SRID, [`UNKNOWN`](Self::UNKNOWN)
+    /// included, is planar, in its own units.
+    ///
+    /// Geographic: 4326 (WGS 84), 4258 (ETRS89), 4269 (NAD83), 4267 (NAD27),
+    /// 4019 (GRS 1980) and 4030 (WGS 84 ellipsoid).
+    pub const fn is_geographic(self) -> bool {
+        matches!(self.0, 4326 | 4258 | 4269 | 4267 | 4019 | 4030)
+    }
 }
 
 impl fmt::Display for SRID {
@@ -98,5 +110,18 @@ impl ToBytes for SRID {
         endian: udled::bytes::Endian,
     ) -> Result<(), W::Error> {
         self.0.write(output, endian)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SRID;
+
+    #[test]
+    fn geographic() {
+        assert!(SRID::WGS84.is_geographic());
+        assert!(SRID::from(4258).is_geographic());
+        assert!(!SRID::WEB_MERCATOR.is_geographic());
+        assert!(!SRID::UNKNOWN.is_geographic());
     }
 }
